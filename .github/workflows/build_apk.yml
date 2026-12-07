@@ -1,4 +1,4 @@
-name: Build HOLO TV APK
+name: Build HOLO TV v6 APK
 
 on:
   push:
@@ -13,37 +13,6 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-
-      - name: Clean Legacy Package & Generate Full-Bleed Red Smiley Fallback PNG
-        run: |
-          rm -rf app/src/main/java/com/moviebox app/src/main/res/drawable/ic_launcher.xml
-          python3 - << 'PY'
-          import os, struct, zlib
-          os.makedirs("app/src/main/res/mipmap-xxxhdpi", exist_ok=True)
-          W = H = 192
-          pix = bytearray([255, 0, 0] * (W * H))
-          def dot(cx, cy, r):
-              r2 = r * r
-              for y in range(max(0, int(cy - r - 1)), min(H, int(cy + r + 2))):
-                  for x in range(max(0, int(cx - r - 1)), min(W, int(cx + r + 2))):
-                      if (x - cx) ** 2 + (y - cy) ** 2 <= r2:
-                          i = (y * W + x) * 3
-                          pix[i] = pix[i+1] = pix[i+2] = 0
-          dot(0.21 * W, 0.525 * H, 0.036 * W)
-          dot(0.75 * W, 0.435 * H, 0.036 * W)
-          p0, p1, p2 = (0.315 * W, 0.62 * H), (0.51 * W, 0.75 * H), (0.655 * W, 0.555 * H)
-          for k in range(121):
-              t = k / 120.0
-              x = (1-t)**2 * p0[0] + 2*(1-t)*t * p1[0] + t**2 * p2[0]
-              y = (1-t)**2 * p0[1] + 2*(1-t)*t * p1[1] + t**2 * p2[1]
-              dot(x, y, 0.032 * W)
-          raw = b"".join(b"\x00" + bytes(pix[y*W*3:(y+1)*W*3]) for y in range(H))
-          def chunk(tag, data):
-              return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", zlib.crc32(tag + data) & 0xffffffff)
-          png = b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", W, H, 8, 2, 0, 0, 0)) + chunk(b"IDAT", zlib.compress(raw, 9)) + chunk(b"IEND", b"")
-          for fn in ("ic_launcher.png", "ic_launcher_round.png"):
-              open(f"app/src/main/res/mipmap-xxxhdpi/{fn}", "wb").write(png)
-          PY
 
       - name: Setup Java 17
         uses: actions/setup-java@v4
@@ -64,13 +33,13 @@ jobs:
         run: gradle assembleRelease --no-daemon
 
       - name: Rename APK
-        run: cp app/build/outputs/apk/release/app-release.apk "HOLO_TV.apk"
+        run: cp app/build/outputs/apk/release/app-release.apk "HOLO_TV_v6.apk"
 
       - name: Publish Direct Download Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v5.0-holotv
-          name: "HOLO TV v5.0 (Fast Resolver + Adaptive Red Smiley DP)"
-          files: "HOLO_TV.apk"
+          tag_name: v6.0-holotv
+          name: "HOLO TV v6.0 (Instant verify_top + Online Watch Fix)"
+          files: "HOLO_TV_v6.apk"
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
