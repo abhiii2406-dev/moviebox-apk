@@ -1,4 +1,4 @@
-name: Build MovieBox v3 APK
+name: Build MovieBox v4 Turbo APK
 
 on:
   push:
@@ -28,12 +28,12 @@ jobs:
       - name: Build Signed Release APK
         run: gradle assembleRelease --no-daemon
       - name: Rename APK
-        run: cp app/build/outputs/apk/release/app-release.apk "MovieBox_v3.apk"
+        run: cp app/build/outputs/apk/release/app-release.apk "MovieBox_v4.apk"
       - name: Publish Direct Download Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v3.0-latest
-          name: "MovieBox v3.0 (All-in-One Fast Engine)"
-          files: "MovieBox_v3.apk"
+          tag_name: v4.0-latest
+          name: "MovieBox v4.0 (Turbo Preload + Clean Screenshots)"
+          files: "MovieBox_v4.apk"
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
