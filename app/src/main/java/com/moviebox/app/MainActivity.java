@@ -7,12 +7,12 @@ import android.graphics.Bitmap;
 import android.graphics.Color;
 import android.net.Uri;
 import android.os.Bundle;
+import android.util.Base64;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.Window;
 import android.view.WindowManager;
 import android.webkit.CookieManager;
-import android.webkit.DownloadListener;
 import android.webkit.JavascriptInterface;
 import android.webkit.WebChromeClient;
 import android.webkit.WebResourceError;
@@ -23,29 +23,35 @@ import android.webkit.WebViewClient;
 import android.widget.FrameLayout;
 import android.widget.ProgressBar;
 
+import org.json.JSONObject;
+
+import java.io.ByteArrayOutputStream;
+import java.io.InputStream;
+import java.net.HttpURLConnection;
+import java.net.URL;
+import java.nio.charset.StandardCharsets;
+
 public class MainActivity extends Activity {
     private static final String APP_URL = "https://moviebot3-edge.rawcreator36.workers.dev";
-    private static final String TG_SHIM =
-        "(function(){" +
-        "if(!window.Telegram){window.Telegram={};}" +
-        "if(!window.Telegram.WebApp){" +
-        "window.Telegram.WebApp={" +
-        "initData:'user=%7B%22id%22%3A999999999%2C%22first_name%22%3A%22Guest%22%7D'," +
-        "initDataUnsafe:{user:{id:999999999,first_name:'Guest',username:'apk_user'}}," +
-        "version:'7.0',platform:'android',colorScheme:'dark',isExpanded:true," +
-        "ready:function(){},expand:function(){},close:function(){}," +
-        "BackButton:{show:function(){},hide:function(){},onClick:function(){}}," +
-        "MainButton:{show:function(){},hide:function(){},setText:function(){},onClick:function(){}}," +
-        "HapticFeedback:{impactOccurred:function(){},notificationOccurred:function(){}}," +
-        "openLink:function(u){if(window.AndroidBridge)window.AndroidBridge.openExternal(u);}," +
-        "openTelegramLink:function(u){if(window.AndroidBridge)window.AndroidBridge.openExternal(u);}" +
-        "};}})();";
 
     private WebView webView;
     private FrameLayout rootLayout;
     private ProgressBar progressBar;
     private View customView;
     private WebChromeClient.CustomViewCallback customViewCallback;
+    private String fastJs = "";
+
+    private String loadAsset(String name) {
+        try (InputStream is = getAssets().open(name);
+             ByteArrayOutputStream baos = new ByteArrayOutputStream()) {
+            byte[] buf = new byte[4096];
+            int n;
+            while ((n = is.read(buf)) != -1) baos.write(buf, 0, n);
+            return baos.toString("UTF-8");
+        } catch (Exception e) {
+            return "";
+        }
+    }
 
     public class Bridge {
         @JavascriptInterface
@@ -53,16 +59,57 @@ public class MainActivity extends Activity {
             if (url == null || url.isEmpty()) return;
             runOnUiThread(() -> {
                 try {
-                    Intent i = new Intent(Intent.ACTION_VIEW, Uri.parse(url));
-                    startActivity(i);
+                    startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(url)));
                 } catch (Exception ignored) {}
             });
+        }
+
+        @JavascriptInterface
+        public void fetchAsync(final String reqId, final String urlStr, final String referer) {
+            new Thread(() -> {
+                String body = "";
+                int status = 0;
+                HttpURLConnection conn = null;
+                try {
+                    conn = (HttpURLConnection) new URL(urlStr).openConnection();
+                    conn.setRequestMethod("GET");
+                    conn.setConnectTimeout(10000);
+                    conn.setReadTimeout(12000);
+                    conn.setInstanceFollowRedirects(true);
+                    conn.setRequestProperty("User-Agent", "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 Chrome/126.0 Mobile Safari/537.36");
+                    if (referer != null && !referer.isEmpty()) {
+                        conn.setRequestProperty("Referer", referer);
+                        conn.setRequestProperty("Origin", referer.replaceAll("/+$", ""));
+                    }
+                    status = conn.getResponseCode();
+                    InputStream is = (status >= 200 && status < 400) ? conn.getInputStream() : conn.getErrorStream();
+                    if (is != null) {
+                        ByteArrayOutputStream baos = new ByteArrayOutputStream();
+                        byte[] buf = new byte[8192];
+                        int n;
+                        while ((n = is.read(buf)) != -1) baos.write(buf, 0, n);
+                        is.close();
+                        body = baos.toString("UTF-8");
+                    }
+                } catch (Exception ignored) {
+                } finally {
+                    if (conn != null) conn.disconnect();
+                }
+                final int fStatus = status;
+                final String b64 = Base64.encodeToString(body.getBytes(StandardCharsets.UTF_8), Base64.NO_WRAP);
+                runOnUiThread(() -> webView.evaluateJavascript(
+                    "window.__mb3NativeCb && window.__mb3NativeCb(" + JSONObject.quote(reqId) + "," + fStatus + "," + JSONObject.quote(b64) + ");",
+                    null
+                ));
+            }).start();
         }
     }
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        fastJs = loadAsset("mb3_fast.js");
+
         Window w = getWindow();
         w.addFlags(WindowManager.LayoutParams.FLAG_DRAWS_SYSTEM_BAR_BACKGROUNDS);
         w.setStatusBarColor(Color.parseColor("#0B0D14"));
@@ -78,9 +125,8 @@ public class MainActivity extends Activity {
 
         progressBar = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
         progressBar.setIndeterminate(true);
-        FrameLayout.LayoutParams pbLp = new FrameLayout.LayoutParams(
-            ViewGroup.LayoutParams.MATCH_PARENT, 10);
-        rootLayout.addView(progressBar, pbLp);
+        rootLayout.addView(progressBar, new FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, 10));
 
         setContentView(rootLayout);
 
@@ -93,7 +139,7 @@ public class MainActivity extends Activity {
         s.setMixedContentMode(WebSettings.MIXED_CONTENT_ALWAYS_ALLOW);
         s.setLoadWithOverviewMode(true);
         s.setUseWideViewPort(true);
-        s.setUserAgentString(s.getUserAgentString() + " MovieBoxAPK/1.0");
+        s.setUserAgentString(s.getUserAgentString() + " MovieBoxAPK/2.0");
 
         CookieManager.getInstance().setAcceptCookie(true);
         CookieManager.getInstance().setAcceptThirdPartyCookies(webView, true);
@@ -104,13 +150,13 @@ public class MainActivity extends Activity {
             @Override
             public void onPageStarted(WebView view, String url, Bitmap favicon) {
                 progressBar.setVisibility(View.VISIBLE);
-                view.evaluateJavascript(TG_SHIM, null);
+                if (!fastJs.isEmpty()) view.evaluateJavascript(fastJs, null);
             }
 
             @Override
             public void onPageFinished(WebView view, String url) {
                 progressBar.setVisibility(View.GONE);
-                view.evaluateJavascript(TG_SHIM, null);
+                if (!fastJs.isEmpty()) view.evaluateJavascript(fastJs, null);
             }
 
             @Override
@@ -129,8 +175,8 @@ public class MainActivity extends Activity {
             public void onReceivedError(WebView view, WebResourceRequest req, WebResourceError err) {
                 if (req.isForMainFrame()) {
                     String html = "<html><body style='background:#0B0D14;color:#fff;font-family:sans-serif;text-align:center;padding:40% 20px;'>"
-                        + "<h2>Server Offline / Reconnecting</h2>"
-                        + "<p style='color:#aaa'>Internet check karein ya thodi der baad retry karein.</p>"
+                        + "<h2>Connection Issue</h2>"
+                        + "<p style='color:#aaa'>Internet check karein ya retry dabain.</p>"
                         + "<button onclick=\"location.href='" + APP_URL + "'\" style='background:#E50914;color:#fff;border:none;padding:12px 28px;border-radius:8px;font-size:16px;'>Retry</button>"
                         + "</body></html>";
                     view.loadDataWithBaseURL(null, html, "text/html", "UTF-8", null);
