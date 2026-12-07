@@ -27,6 +27,7 @@ import org.json.JSONObject;
 
 import java.io.ByteArrayOutputStream;
 import java.io.InputStream;
+import java.net.CookieHandler;
 import java.net.HttpURLConnection;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
@@ -68,37 +69,51 @@ public class MainActivity extends Activity {
         public void fetchAsync(final String reqId, final String urlStr, final String referer) {
             new Thread(() -> {
                 String body = "";
+                String finalUrl = urlStr;
                 int status = 0;
                 HttpURLConnection conn = null;
                 try {
-                    conn = (HttpURLConnection) new URL(urlStr).openConnection();
-                    conn.setRequestMethod("GET");
-                    conn.setConnectTimeout(10000);
-                    conn.setReadTimeout(12000);
-                    conn.setInstanceFollowRedirects(true);
-                    conn.setRequestProperty("User-Agent", "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 Chrome/126.0 Mobile Safari/537.36");
-                    if (referer != null && !referer.isEmpty()) {
-                        conn.setRequestProperty("Referer", referer);
-                        conn.setRequestProperty("Origin", referer.replaceAll("/+$", ""));
-                    }
-                    status = conn.getResponseCode();
-                    InputStream is = (status >= 200 && status < 400) ? conn.getInputStream() : conn.getErrorStream();
-                    if (is != null) {
-                        ByteArrayOutputStream baos = new ByteArrayOutputStream();
-                        byte[] buf = new byte[8192];
-                        int n;
-                        while ((n = is.read(buf)) != -1) baos.write(buf, 0, n);
-                        is.close();
-                        body = baos.toString("UTF-8");
+                    String cur = urlStr;
+                    for (int hop = 0; hop < 5; hop++) {
+                        conn = (HttpURLConnection) new URL(cur).openConnection();
+                        conn.setRequestMethod("GET");
+                        conn.setConnectTimeout(10000);
+                        conn.setReadTimeout(12000);
+                        conn.setInstanceFollowRedirects(false);
+                        conn.setRequestProperty("User-Agent", "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 Chrome/126.0 Mobile Safari/537.36");
+                        if (referer != null && !referer.isEmpty()) {
+                            conn.setRequestProperty("Referer", referer);
+                        }
+                        status = conn.getResponseCode();
+                        if (status == 301 || status == 302 || status == 303 || status == 307 || status == 308) {
+                            String loc = conn.getHeaderField("Location");
+                            conn.disconnect();
+                            if (loc == null || loc.isEmpty()) break;
+                            cur = new URL(new URL(cur), loc).toString();
+                            finalUrl = cur;
+                            continue;
+                        }
+                        finalUrl = conn.getURL().toString();
+                        InputStream is = (status >= 200 && status < 400) ? conn.getInputStream() : conn.getErrorStream();
+                        if (is != null) {
+                            ByteArrayOutputStream baos = new ByteArrayOutputStream();
+                            byte[] buf = new byte[8192];
+                            int n;
+                            while ((n = is.read(buf)) != -1) baos.write(buf, 0, n);
+                            is.close();
+                            body = baos.toString("UTF-8");
+                        }
+                        break;
                     }
                 } catch (Exception ignored) {
                 } finally {
                     if (conn != null) conn.disconnect();
                 }
                 final int fStatus = status;
+                final String fUrl = finalUrl;
                 final String b64 = Base64.encodeToString(body.getBytes(StandardCharsets.UTF_8), Base64.NO_WRAP);
                 runOnUiThread(() -> webView.evaluateJavascript(
-                    "window.__mb3NativeCb && window.__mb3NativeCb(" + JSONObject.quote(reqId) + "," + fStatus + "," + JSONObject.quote(b64) + ");",
+                    "window.__mb3NativeCb && window.__mb3NativeCb(" + JSONObject.quote(reqId) + "," + fStatus + "," + JSONObject.quote(fUrl) + "," + JSONObject.quote(b64) + ");",
                     null
                 ));
             }).start();
@@ -108,6 +123,7 @@ public class MainActivity extends Activity {
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        CookieHandler.setDefault(new java.net.CookieManager());
         fastJs = loadAsset("mb3_fast.js");
 
         Window w = getWindow();
@@ -139,7 +155,7 @@ public class MainActivity extends Activity {
         s.setMixedContentMode(WebSettings.MIXED_CONTENT_ALWAYS_ALLOW);
         s.setLoadWithOverviewMode(true);
         s.setUseWideViewPort(true);
-        s.setUserAgentString(s.getUserAgentString() + " MovieBoxAPK/2.0");
+        s.setUserAgentString(s.getUserAgentString() + " MovieBoxAPK/3.0");
 
         CookieManager.getInstance().setAcceptCookie(true);
         CookieManager.getInstance().setAcceptThirdPartyCookies(webView, true);
