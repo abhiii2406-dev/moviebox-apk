@@ -1,6 +1,6 @@
 (function(){
-  if (window.__MB3_FAST_V2__) return;
-  window.__MB3_FAST_V2__ = true;
+  if (window.__MB3_FAST_V3__) return;
+  window.__MB3_FAST_V3__ = true;
 
   if (!window.Telegram) window.Telegram = {};
   if (!window.Telegram.WebApp) {
@@ -23,7 +23,7 @@
   const pending = {};
   let seq = 0;
 
-  window.__mb3NativeCb = function(id, status, b64) {
+  window.__mb3NativeCb = function(id, status, finalUrl, b64) {
     const fn = pending[id];
     if (!fn) return;
     delete pending[id];
@@ -36,19 +36,19 @@
     } catch (_) {
       try { text = atob(b64 || ""); } catch (_) {}
     }
-    fn({ ok: status >= 200 && status < 300, status: status, text: text });
+    fn({ ok: status >= 200 && status < 300, status: status, finalUrl: finalUrl || "", text: text });
   };
 
   function nativeGet(url, ref) {
     return new Promise(function(resolve) {
       if (!window.AndroidBridge || !window.AndroidBridge.fetchAsync) {
-        return resolve({ ok: false, status: 0, text: "" });
+        return resolve({ ok: false, status: 0, finalUrl: url, text: "" });
       }
       const id = "r_" + (++seq) + "_" + Date.now();
       const timer = setTimeout(function() {
         if (pending[id]) {
           delete pending[id];
-          resolve({ ok: false, status: 408, text: "" });
+          resolve({ ok: false, status: 408, finalUrl: url, text: "" });
         }
       }, 14000);
       pending[id] = function(res) {
@@ -81,6 +81,13 @@
       .trim();
   }
 
+  function mkJson(obj) {
+    return new Response(JSON.stringify(obj), {
+      status: 200,
+      headers: { "Content-Type": "application/json" }
+    });
+  }
+
   function parseCards(html) {
     const doc = new DOMParser().parseFromString(html, "text/html");
     let nodes = doc.querySelectorAll("li.thumb");
@@ -97,9 +104,7 @@
       if (/\/(category|tag|page)\//i.test(href) || seen.has(href)) return;
       const imgEl = el.querySelector("img");
       let img = "";
-      if (imgEl) {
-        img = (imgEl.getAttribute("data-src") || imgEl.getAttribute("data-lazy-src") || imgEl.getAttribute("src") || "").trim();
-      }
+      if (imgEl) img = (imgEl.getAttribute("data-src") || imgEl.getAttribute("data-lazy-src") || imgEl.getAttribute("src") || "").trim();
       const tEl = el.querySelector("p, figcaption, h1, h2, h3, h4");
       let title = cleanT((tEl ? tEl.textContent : "") || (imgEl ? imgEl.getAttribute("alt") : "") || a.getAttribute("title") || "");
       if (title.length < 2) return;
@@ -109,15 +114,96 @@
     return out;
   }
 
-  function mkJson(obj) {
-    return new Response(JSON.stringify(obj), {
-      status: 200,
-      headers: { "Content-Type": "application/json" }
+  function parseMoviePage(html, pageUrl) {
+    const doc = new DOMParser().parseFromString(html, "text/html");
+    const h1 = doc.querySelector("h1.page-title, h1.entry-title, h1, title");
+    const title = cleanT(h1 ? h1.textContent : "Movie");
+    const og = doc.querySelector('meta[property="og:image"]');
+    let poster = og ? (og.getAttribute("content") || "").trim() : "";
+
+    const body = doc.querySelector("main, .page-body, .entry-content, article") || doc.body;
+    const screenshots = [];
+    const seenImg = new Set();
+    body.querySelectorAll("img").forEach(function(im) {
+      const src = (im.getAttribute("data-src") || im.getAttribute("data-lazy-src") || im.getAttribute("src") || "").trim();
+      if (!src || !src.startsWith("http") || seenImg.has(src)) return;
+      if (/logo|icon|avatar|emoji|telegram|imdb|rating|button|gif/i.test(src)) return;
+      seenImg.add(src);
+      if (!poster) poster = src;
+      else if (screenshots.length < 6) screenshots.push(src);
     });
+
+    const links = [];
+    const seenL = new Set();
+    const hostRe = /(hubcloud|hubcdn|hubdrive|hblinks|gdflix|gdtot|filepress|pixeldrain|gadgetsweb|crypto|vcloud|fastdl|drive\.|gofile|stream|watch|download)/i;
+    body.querySelectorAll("a[href]").forEach(function(a) {
+      const href = (a.getAttribute("href") || "").trim();
+      if (!href || !href.startsWith("http") || seenL.has(href)) return;
+      if (/hdhub4u|t\.me|telegram|whatsapp|facebook|twitter|instagram|imdb\.com|youtube\.com|youtu\.be|mailto:|#/i.test(href)) return;
+      let label = cleanT(a.textContent || "");
+      const parentT = a.parentElement ? cleanT(a.parentElement.textContent || "") : "";
+      if (label.length < 3 && parentT.length >= 3 && parentT.length <= 90) label = parentT;
+      if (!hostRe.test(href) && !/(480p|720p|1080p|2160p|4k|episode|ep\s*\d|download|watch|pack|season|hubcloud|drive)/i.test(label + " " + parentT)) return;
+      seenL.add(href);
+      links.push({
+        label: (label || "Download / Watch").slice(0, 72),
+        title: (label || "Download / Watch").slice(0, 72),
+        url: href
+      });
+    });
+
+    return { title: title, poster: poster, source: pageUrl, screenshots: screenshots, links: links };
+  }
+
+  async function resolveNative(startUrl) {
+    const mirrors = [];
+    const seen = new Set();
+    const addMirror = function(label, url) {
+      if (!url || !url.startsWith("http") || seen.has(url)) return;
+      seen.add(url);
+      mirrors.push({ label: label, name: label, url: url });
+    };
+
+    let cur = startUrl;
+    for (let hop = 0; hop < 4; hop++) {
+      if (/\.(mp4|mkv|m3u8)(\?|$)/i.test(cur) || /googleusercontent\.com|pixeldrain\.com\/api\/file|r2\.dev|workers\.dev\/dl/i.test(cur)) {
+        addMirror("Direct Fast Stream", cur);
+        break;
+      }
+      const nr = await nativeGet(cur, cur);
+      if (!nr.ok || !nr.text) break;
+      const html = nr.text;
+      const fUrl = nr.finalUrl || cur;
+
+      // Direct media / GoogleUserContent / Pixeldrain / HubCloud mirrors
+      const mDirect = html.match(/https?:\/\/(?:video-downloads\.googleusercontent\.com|[^\s"'<>]+?\.(?:mp4|mkv|m3u8)|pixeldrain\.com\/api\/file\/[A-Za-z0-9_-]+)[^\s"'<>]*/gi) || [];
+      mDirect.forEach(function(u, idx) {
+        addMirror(idx === 0 ? "Fast Direct Play" : ("Direct Mirror " + (idx + 1)), u.replace(/&amp;/g, "&"));
+      });
+
+      const pd = html.match(/https?:\/\/pixeldrain\.com\/u\/([A-Za-z0-9_-]+)/i);
+      if (pd) addMirror("Pixeldrain Fast", "https://pixeldrain.com/api/file/" + pd[1]);
+
+      if (mirrors.length > 0) break;
+
+      // Next hop: HubCloud gamerxyt / hubcloud.php / drive link
+      const nextM = html.match(/https?:\/\/(?:gamerxyt\.com|hubcloud\.[a-z]+|hubcdn\.[a-z]+|vcloud\.[a-z]+)[^\s"'<>]+/i)
+        || html.match(/var\s+url\s*=\s*['"](https?:\/\/[^'"]+)['"]/i)
+        || html.match(/location\.href\s*=\s*['"](https?:\/\/[^'"]+)['"]/i);
+      if (nextM) {
+        const nxt = (nextM[1] || nextM[0]).replace(/&amp;/g, "&");
+        if (nxt && nxt !== cur && nxt !== fUrl) {
+          cur = nxt;
+          continue;
+        }
+      }
+      break;
+    }
+    return mirrors;
   }
 
   async function fetchLivePage(pg) {
-    const ck = "mb3_p_v2_" + pg;
+    const ck = "mb3_p_v3_" + pg;
     const cached = cGet(ck, 600000);
     if (cached && cached.length >= 10) return cached;
     const u = pg <= 1 ? (BASE + "/") : (BASE + "/page/" + pg + "/");
@@ -133,8 +219,7 @@
   }
 
   function prefetchPage(pg) {
-    if (pg > 15) return;
-    if (cGet("mb3_p_v2_" + pg, 600000)) return;
+    if (pg > 15 || cGet("mb3_p_v3_" + pg, 600000)) return;
     setTimeout(function() { fetchLivePage(pg).catch(function(){}); }, 250);
   }
 
@@ -146,10 +231,9 @@
       if (u.pathname === "/api/search") {
         const q = (u.searchParams.get("q") || "").trim();
         if (q.length < 2) return mkJson({ q: q, items: [] });
-        const ck = "mb3_s_v2_" + q.toLowerCase();
+        const ck = "mb3_s_v3_" + q.toLowerCase();
         const cached = cGet(ck, 600000);
         if (cached && cached.length) return mkJson({ q: q, items: cached });
-
         const su = SRCH + "?q=" + encodeURIComponent(q) + "&query_by=post_title&sort_by=sort_by_date:desc&limit=24&highlight_fields=none&use_cache=true&page=1";
         const nr = await nativeGet(su, BASE + "/");
         if (nr.ok && nr.text) {
@@ -167,8 +251,7 @@
               link = link.replace(/^https?:\/\/[^/]*hdhub4u[^/]*/i, BASE);
               if (seen.has(link)) continue;
               seen.add(link);
-              const img = String(doc.post_thumbnail || doc.img || "").trim();
-              items.push({ title: title, badge: "", img: img, url: link });
+              items.push({ title: title, badge: "", img: String(doc.post_thumbnail || doc.img || "").trim(), url: link });
             }
             if (items.length) cSet(ck, items);
             return mkJson({ q: q, items: items });
@@ -178,7 +261,7 @@
 
       if (u.pathname === "/api/latest") {
         const pg = Math.max(1, parseInt(u.searchParams.get("page") || "1", 10) || 1);
-        const ck = "mb3_p_v2_" + pg;
+        const ck = "mb3_p_v3_" + pg;
         const cached = cGet(ck, 600000);
         if (cached && cached.length >= 10) {
           prefetchPage(pg + 1);
@@ -192,16 +275,35 @@
       }
 
       if (u.pathname === "/api/movie") {
-        const mv = u.searchParams.get("url") || "";
-        const ck = "mb3_m_v2_" + mv.slice(-80);
-        const cached = cGet(ck, 1800000);
-        if (cached) return mkJson(cached);
-        const res = await origFetch(input, init);
-        if (res.ok) {
-          const j = await res.clone().json().catch(function(){ return null; });
-          if (j && !j.error && ((j.links && j.links.length) || j.poster)) cSet(ck, j);
+        const mv = (u.searchParams.get("url") || "").trim();
+        if (mv.startsWith("http")) {
+          const ck = "mb3_m_v3_" + mv.slice(-80);
+          const cached = cGet(ck, 1800000);
+          if (cached && cached.links && cached.links.length) return mkJson(cached);
+          const target = mv.replace(/^https?:\/\/[^/]*hdhub4u[^/]*/i, BASE);
+          const nr = await nativeGet(target, BASE + "/");
+          if (nr.ok && nr.text) {
+            const parsed = parseMoviePage(nr.text, target);
+            if (parsed.links.length > 0) {
+              cSet(ck, parsed);
+              return mkJson(parsed);
+            }
+          }
         }
-        return res;
+      }
+
+      if (u.pathname === "/api/resolve") {
+        const ru = (u.searchParams.get("url") || "").trim();
+        if (ru.startsWith("http")) {
+          const ck = "mb3_r_v3_" + ru.slice(-80);
+          const cached = cGet(ck, 900000);
+          if (cached && cached.length) return mkJson({ mirrors: cached });
+          const mirrors = await resolveNative(ru);
+          if (mirrors.length > 0) {
+            cSet(ck, mirrors);
+            return mkJson({ mirrors: mirrors });
+          }
+        }
       }
     } catch (_) {}
     return origFetch(input, init);
