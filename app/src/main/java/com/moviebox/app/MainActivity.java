@@ -31,9 +31,12 @@ import java.net.CookieHandler;
 import java.net.HttpURLConnection;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 
 public class MainActivity extends Activity {
     private static final String APP_URL = "https://moviebot3-edge.rawcreator36.workers.dev";
+    private final ExecutorService netPool = Executors.newFixedThreadPool(8);
 
     private WebView webView;
     private FrameLayout rootLayout;
@@ -67,7 +70,7 @@ public class MainActivity extends Activity {
 
         @JavascriptInterface
         public void fetchAsync(final String reqId, final String urlStr, final String referer) {
-            new Thread(() -> {
+            netPool.execute(() -> {
                 String body = "";
                 String finalUrl = urlStr;
                 int status = 0;
@@ -77,9 +80,10 @@ public class MainActivity extends Activity {
                     for (int hop = 0; hop < 5; hop++) {
                         conn = (HttpURLConnection) new URL(cur).openConnection();
                         conn.setRequestMethod("GET");
-                        conn.setConnectTimeout(10000);
-                        conn.setReadTimeout(12000);
+                        conn.setConnectTimeout(8000);
+                        conn.setReadTimeout(10000);
                         conn.setInstanceFollowRedirects(false);
+                        conn.setRequestProperty("Connection", "keep-alive");
                         conn.setRequestProperty("User-Agent", "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 Chrome/126.0 Mobile Safari/537.36");
                         if (referer != null && !referer.isEmpty()) {
                             conn.setRequestProperty("Referer", referer);
@@ -97,7 +101,7 @@ public class MainActivity extends Activity {
                         InputStream is = (status >= 200 && status < 400) ? conn.getInputStream() : conn.getErrorStream();
                         if (is != null) {
                             ByteArrayOutputStream baos = new ByteArrayOutputStream();
-                            byte[] buf = new byte[8192];
+                            byte[] buf = new byte[16384];
                             int n;
                             while ((n = is.read(buf)) != -1) baos.write(buf, 0, n);
                             is.close();
@@ -116,13 +120,15 @@ public class MainActivity extends Activity {
                     "window.__mb3NativeCb && window.__mb3NativeCb(" + JSONObject.quote(reqId) + "," + fStatus + "," + JSONObject.quote(fUrl) + "," + JSONObject.quote(b64) + ");",
                     null
                 ));
-            }).start();
+            });
         }
     }
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        System.setProperty("http.keepAlive", "true");
+        System.setProperty("http.maxConnections", "12");
         CookieHandler.setDefault(new java.net.CookieManager());
         fastJs = loadAsset("mb3_fast.js");
 
@@ -151,11 +157,12 @@ public class MainActivity extends Activity {
         s.setDomStorageEnabled(true);
         s.setDatabaseEnabled(true);
         s.setAllowFileAccess(true);
+        s.setCacheMode(WebSettings.LOAD_DEFAULT);
         s.setMediaPlaybackRequiresUserGesture(false);
         s.setMixedContentMode(WebSettings.MIXED_CONTENT_ALWAYS_ALLOW);
         s.setLoadWithOverviewMode(true);
         s.setUseWideViewPort(true);
-        s.setUserAgentString(s.getUserAgentString() + " MovieBoxAPK/3.0");
+        s.setUserAgentString(s.getUserAgentString() + " MovieBoxAPK/4.0");
 
         CookieManager.getInstance().setAcceptCookie(true);
         CookieManager.getInstance().setAcceptThirdPartyCookies(webView, true);
@@ -236,6 +243,12 @@ public class MainActivity extends Activity {
         });
 
         webView.loadUrl(APP_URL);
+    }
+
+    @Override
+    protected void onDestroy() {
+        netPool.shutdownNow();
+        super.onDestroy();
     }
 
     @Override
