@@ -1,6 +1,6 @@
 (function(){
-  if (window.__HOLO_TV_V5__) return;
-  window.__HOLO_TV_V5__ = true;
+  if (window.__HOLO_TV_V6__) return;
+  window.__HOLO_TV_V6__ = true;
 
   if (!window.Telegram) window.Telegram = {};
   if (!window.Telegram.WebApp) {
@@ -24,7 +24,6 @@
   const inflight = {};
   let seq = 0;
 
-  // Rename visible MOVIE BOX header to HOLO TV
   function rebrandUI() {
     try {
       document.title = "HOLO TV";
@@ -67,7 +66,7 @@
           delete pending[id];
           resolve({ ok: false, status: 408, finalUrl: url, text: "" });
         }
-      }, ms || 9000);
+      }, ms || 8500);
       pending[id] = function(res) {
         clearTimeout(timer);
         resolve(res);
@@ -97,6 +96,10 @@
       .replace(/\s*[–—|-]\s*HDHub4u.*$/i, "")
       .replace(/\s+/g, " ")
       .trim();
+  }
+
+  function normPostUrl(u) {
+    return String(u || "").trim().replace(/^https?:\/\/[^/]*hdhub4u[^/]*/i, BASE).replace(/\/+$/, "") + "/";
   }
 
   function mkJson(obj) {
@@ -136,8 +139,7 @@
         if (!c) continue;
         if (/^https?:\/\//i.test(c.trim())) return c.trim();
         let dec = safeAtob(c);
-        const tryStrs = [c, dec, rot13(dec)];
-        for (const s of tryStrs) {
+        for (const s of [c, dec, rot13(dec)]) {
           if (!s) continue;
           const hm = s.match(/https?:\/\/[^\s"'<>\\]+/i);
           if (hm && !/gadgetsweb|taazabull/i.test(hm[0])) return hm[0];
@@ -150,6 +152,20 @@
               }
             } catch (_) {}
           }
+        }
+      }
+    } catch (_) {}
+    return "";
+  }
+
+  function decodeB64ParamUrl(u) {
+    try {
+      const parsed = new URL(u);
+      for (const k of ["r", "id", "url", "link"]) {
+        const v = parsed.searchParams.get(k);
+        if (v && v.length >= 16) {
+          const dec = safeAtob(v);
+          if (/^https?:\/\//i.test(dec.trim())) return dec.trim();
         }
       }
     } catch (_) {}
@@ -182,6 +198,56 @@
     return out;
   }
 
+  function getPrevContext(a) {
+    try {
+      let cur = a.closest ? (a.closest("p, div, li, h1, h2, h3, h4, h5, h6") || a.parentElement) : a.parentElement;
+      for (let i = 0; i < 3 && cur; i++) {
+        let prev = cur.previousElementSibling;
+        for (let j = 0; j < 3 && prev; j++) {
+          const t = cleanT(prev.textContent || "");
+          if (t && t.length <= 160 && /(480p|720p|1080p|2160p|4k|episode|ep\s*\d|season|pack|hevc|x264|gb|mb)/i.test(t)) {
+            return t;
+          }
+          prev = prev.previousElementSibling;
+        }
+        cur = cur.parentElement;
+      }
+    } catch (_) {}
+    return "";
+  }
+
+  function extractLinkMeta(aText, parentT, prevT) {
+    const combo = [aText, parentT, prevT].filter(Boolean).join(" | ");
+    let quality = "";
+    const epM = combo.match(/\b(?:episode|ep)\s*[-:#]?\s*(\d{1,3})\b/i);
+    if (/\b(?:2160p|4k)\b/i.test(combo)) quality = "4K";
+    else if (/\b1080p\b/i.test(combo)) quality = "1080p";
+    else if (/\b720p\b/i.test(combo)) quality = "720p";
+    else if (/\b480p\b/i.test(combo)) quality = "480p";
+    else if (epM) quality = "EP " + epM[1];
+    else if (/\b(?:zip|pack|complete|season)\b/i.test(combo)) quality = "Pack";
+    else quality = (aText || "Download").slice(0, 22);
+
+    const szM = combo.match(/\b(\d+(?:\.\d+)?\s*(?:GB|MB))\b/i);
+    const size = szM ? szM[1].replace(/\s+/g, " ").toUpperCase() : "";
+
+    const tags = [];
+    if (epM && !/^EP\s/i.test(quality)) tags.push("EP " + epM[1]);
+    if (/\b10bit\b/i.test(combo)) tags.push("10Bit");
+    if (/\bhevc|x265\b/i.test(combo)) tags.push("HEVC");
+    else if (/\bx264\b/i.test(combo)) tags.push("x264");
+    if (/\bzip|pack\b/i.test(combo)) tags.push("Pack");
+    if (/\bhindi\b/i.test(combo) && /\benglish|dual\b/i.test(combo)) tags.push("Dual Audio");
+    else if (/\bhindi\b/i.test(combo)) tags.push("Hindi");
+    let extra = tags.join(" • ");
+    if (!extra && aText && aText.toLowerCase() !== quality.toLowerCase() && !/^download$/i.test(aText)) {
+      extra = aText.slice(0, 42);
+    }
+
+    const label = (quality + (extra ? " • " + extra : "")).slice(0, 72);
+    return { quality: quality, label: label, extra: extra, size: size };
+  }
+
   function parseMoviePage(html, pageUrl) {
     const doc = new DOMParser().parseFromString(html, "text/html");
     const h1 = doc.querySelector("h1.page-title, h1.entry-title, h1, title");
@@ -189,7 +255,10 @@
     const og = doc.querySelector('meta[property="og:image"]');
     let poster = og ? (og.getAttribute("content") || "").trim() : "";
 
-    // Strictly pick post body (NOT whole <main> which contains related movies)
+    // Extract IMDb ID so Online Watch (/api/hp_resolve & /api/fn_check) matches instantly
+    const imdbM = html.match(/imdb\.com\/title\/(tt\d{6,9})/i) || html.match(/\b(tt\d{7,9})\b/);
+    const imdb = imdbM ? imdbM[1] : "";
+
     const rawBody = doc.querySelector(".page-body, .entry-content, .post-content, .single-post-content, article") || doc.body;
     const body = rawBody.cloneNode(true);
     body.querySelectorAll("li.thumb, .related, .related-posts, .yarpp-related, .recent-movies, aside, footer, header, nav, .sidebar, .comments, script, style").forEach(function(el) {
@@ -208,45 +277,53 @@
       const parentA = im.closest ? im.closest("a") : null;
       const pHref = parentA ? (parentA.getAttribute("href") || "") : "";
       if (badImgRe.test(src) || badImgRe.test(alt) || badImgRe.test(pHref)) return;
-      // Skip if image is wrapped in a link to another hdhub4u movie post
       if (pHref && /hdhub4u/i.test(pHref) && !/\.(jpg|jpeg|png|webp)(\?|$)/i.test(pHref)) return;
       const fname = imgBaseName(src);
       if (poster && (src === poster || (posterFile && fname === posterFile))) return;
       seenImg.add(src);
-      if (!poster) {
-        poster = src;
-      } else if (screenshots.length < 6) {
-        screenshots.push(src);
-      }
+      if (!poster) poster = src;
+      else if (screenshots.length < 6) screenshots.push(src);
     });
 
     const links = [];
     const seenL = new Set();
-    const hostRe = /(hubcloud|hubcdn|hubdrive|hblinks|gdflix|gdtot|filepress|pixeldrain|gadgetsweb|taazabull|crypto|vcloud|fastdl|drive\.|gofile|stream|watch|download)/i;
+    const hostRe = /(hubcloud|hubcdn|hubdrive|hblinks|gdflix|gdtot|filepress|pixeldrain|gadgetsweb|taazabull|crypto|vcloud|fastdl|drive\.|gofile|stream|watch|download|hdstream)/i;
     body.querySelectorAll("a[href]").forEach(function(a) {
       const href = (a.getAttribute("href") || "").trim().replace(/&amp;/g, "&");
       if (!href || !href.startsWith("http") || seenL.has(href)) return;
       if (/hdhub4u|t\.me|telegram|whatsapp|wa\.me|facebook|twitter|instagram|imdb\.com|youtube\.com|youtu\.be|mailto:|#/i.test(href)) return;
-      let label = cleanT(a.textContent || "");
+      const aText = cleanT(a.textContent || "");
       const parentT = a.parentElement ? cleanT(a.parentElement.textContent || "") : "";
-      if (label.length < 3 && parentT.length >= 3 && parentT.length <= 95) label = parentT;
-      if (!hostRe.test(href) && !/(480p|720p|1080p|2160p|4k|episode|ep\s*\d|download|watch|pack|season|hubcloud|drive)/i.test(label + " " + parentT)) return;
+      const prevT = getPrevContext(a);
+      if (!hostRe.test(href) && !/(480p|720p|1080p|2160p|4k|episode|ep\s*\d|download|watch|pack|season|hubcloud|drive)/i.test(aText + " " + parentT + " " + prevT)) return;
       seenL.add(href);
+      const meta = extractLinkMeta(aText, parentT.length <= 130 ? parentT : "", prevT);
       links.push({
-        label: (label || "Download / Watch").slice(0, 72),
-        title: (label || "Download / Watch").slice(0, 72),
+        quality: meta.quality,
+        label: meta.label,
+        title: meta.label,
+        extra: meta.extra,
+        size: meta.size,
         url: href
       });
     });
 
-    return { title: title, poster: poster, source: pageUrl, screenshots: screenshots, links: links };
+    return {
+      title: title,
+      poster: poster,
+      source: pageUrl,
+      imdb: imdb,
+      imdb_id: imdb,
+      screenshots: screenshots,
+      links: links
+    };
   }
 
   async function fetchMovieNative(mvUrl) {
-    const target = mvUrl.replace(/^https?:\/\/[^/]*hdhub4u[^/]*/i, BASE);
-    const ck = "holo_m_v5_" + target.slice(-80);
+    const target = normPostUrl(mvUrl);
+    const ck = "holo_m_v6_" + target.slice(-80);
     const cached = cGet(ck, 1800000);
-    if (cached && cached.links && cached.links.length) return cached;
+    if (cached && ((cached.links && cached.links.length) || cached.poster)) return cached;
     if (inflight[ck]) return inflight[ck];
     inflight[ck] = (async function() {
       try {
@@ -265,59 +342,90 @@
     return inflight[ck];
   }
 
+  function hostPriority(u) {
+    if (/hubcloud|gamerxyt/i.test(u)) return 1;
+    if (/hblinks/i.test(u)) return 2;
+    if (/hubcdn|vcloud/i.test(u)) return 3;
+    if (/gadgetsweb|taazabull/i.test(u)) return 4;
+    if (/pixeldrain/i.test(u)) return 5;
+    if (/hubdrive|gdflix/i.test(u)) return 6;
+    return 9;
+  }
+
   async function resolveNative(startUrl) {
     const mirrors = [];
     const seen = new Set();
     const addMirror = function(label, url) {
-      if (!url || !url.startsWith("http") || seen.has(url)) return;
-      const cleanU = url.replace(/&amp;/g, "&").trim();
+      if (!url || !url.startsWith("http")) return;
+      let cleanU = url.replace(/&amp;/g, "&").trim();
+      const pdm = cleanU.match(/https?:\/\/pixeldrain\.(?:com|dev)\/u\/([A-Za-z0-9_-]+)/i);
+      if (pdm) cleanU = "https://pixeldrain.dev/api/file/" + pdm[1] + "?download";
       if (seen.has(cleanU)) return;
       seen.add(cleanU);
       mirrors.push({ label: label, name: label, url: cleanU });
     };
 
     const t0 = Date.now();
-    let cur = startUrl.replace(/&amp;/g, "&");
+    let cur = String(startUrl || "").replace(/&amp;/g, "&").trim();
+    const b64u = decodeB64ParamUrl(cur);
+    if (b64u) cur = b64u;
     let bestHop = cur;
 
     for (let hop = 0; hop < 6; hop++) {
-      if (Date.now() - t0 > 7500) break;
-      if (/\.(mp4|mkv|m3u8)(\?|$)/i.test(cur) || /googleusercontent\.com|pixeldrain\.(?:com|dev)\/api\/file|r2\.dev|fsl\.gigabytes|workers\.dev\/dl/i.test(cur)) {
-        addMirror("Direct Fast Stream", cur);
+      if (Date.now() - t0 > 6500) break;
+      if (/\.(mp4|mkv|m3u8)(\?|$)/i.test(cur) || /googleusercontent\.com|pixeldrain\.(?:com|dev)\/(?:api\/file|u\/)|r2\.dev|fsl\.gigabytes|workers\.dev\/dl/i.test(cur)) {
+        addMirror(/pixeldrain/i.test(cur) ? "Pixeldrain Fast" : "Direct Fast Stream", cur);
         break;
       }
 
-      let nr = await nativeGet(cur, bestHop, 5500);
+      let nr = await nativeGet(cur, bestHop, 4800);
       if (!nr.ok || !nr.text) break;
       let html = nr.text;
       let fUrl = nr.finalUrl || cur;
       bestHop = fUrl;
 
-      // Cookie-reload gate (e.g. hubcdn.wiki)
       if (/location\.reload|document\.cookie/i.test(html) && html.length < 15000 && !/hubcloud\.php|pixeldrain|googleusercontent/i.test(html)) {
-        const nr2 = await nativeGet(fUrl, fUrl, 5000);
+        const nr2 = await nativeGet(fUrl, fUrl, 4500);
         if (nr2.ok && nr2.text) { html = nr2.text; fUrl = nr2.finalUrl || fUrl; bestHop = fUrl; }
       }
 
-      // 1. Direct media / fast download servers
-      const directRe = /https?:\/\/(?:video-downloads\.googleusercontent\.com|[^\s"'<>]+?\.r2\.dev\/[^\s"'<>]+|fsl[^\s"'<>]+|pixeldrain\.(?:com|dev)\/api\/file\/[A-Za-z0-9_-]+|[^\s"'<>]+?\.(?:mp4|mkv|m3u8)(?:\?[^\s"'<>]*)?)[^\s"'<>]*/gi;
+      // 1. GamerXYT / HubCloud final mirror buttons via DOM
+      if (/gamerxyt|hubcloud\.php/i.test(fUrl) || /fsl\s*server|pixelserver|10gbps|download\s*file/i.test(html)) {
+        try {
+          const pdoc = new DOMParser().parseFromString(html, "text/html");
+          pdoc.querySelectorAll("a[href]").forEach(function(a) {
+            const h = (a.getAttribute("href") || "").trim().replace(/&amp;/g, "&");
+            const tx = cleanT(a.textContent || "");
+            if (!h || !h.startsWith("http")) return;
+            if (/telegram|t\.me|whatsapp|hdhub4u|gamerxyt|hubcloud\.php|javascript:|#/i.test(h)) return;
+            if (/fsl|pixeldrain|googleusercontent|r2\.dev|workers\.dev|gpdl|buzz|cdn|dl\.|drive/i.test(h) || /(download|fsl|pixel|10gbps|direct|server|cloud|zip)/i.test(tx)) {
+              const lbl = /pixel/i.test(tx + h) ? "Pixeldrain Fast"
+                : /fsl/i.test(tx + h) ? "FSL Fast Server"
+                : /10gbps|r2\.dev|cloud/i.test(tx + h) ? "10Gbps Direct"
+                : /googleusercontent/i.test(h) ? "Google Direct"
+                : (tx ? tx.slice(0, 26) : "Fast Mirror");
+              addMirror(lbl, h);
+            }
+          });
+        } catch (_) {}
+      }
+
+      // 2. Regex sweep for direct media / fast download servers
+      const directRe = /https?:\/\/(?:video-downloads\.googleusercontent\.com|[^\s"'<>]+?\.r2\.dev\/[^\s"'<>]+|[^\s"'<>]*fsl[^\s"'<>]+|pixeldrain\.(?:com|dev)\/(?:api\/file|u)\/[A-Za-z0-9_-]+|[^\s"'<>]+?\.(?:mp4|mkv|m3u8)(?:\?[^\s"'<>]*)?)[^\s"'<>]*/gi;
       const mDirect = html.match(directRe) || [];
       mDirect.forEach(function(u, idx) {
-        if (/logo|sample|trailer|ads/i.test(u)) return;
+        if (/logo|sample|trailer|ads|\.js|\.css/i.test(u)) return;
         const lbl = /pixeldrain/i.test(u) ? "Pixeldrain Fast"
           : /fsl/i.test(u) ? "FSL Fast Server"
-          : /googleusercontent/i.test(u) ? "Google Direct Fast"
-          : /r2\.dev/i.test(u) ? "Cloudflare R2 Fast"
+          : /googleusercontent/i.test(u) ? "Google Direct"
+          : /r2\.dev/i.test(u) ? "10Gbps Direct"
           : (idx === 0 ? "Direct Fast Play" : ("Direct Mirror " + (idx + 1)));
         addMirror(lbl, u);
       });
 
-      const pd = html.match(/https?:\/\/pixeldrain\.(?:com|dev)\/u\/([A-Za-z0-9_-]+)/i);
-      if (pd) addMirror("Pixeldrain Fast", "https://pixeldrain.com/api/file/" + pd[1]);
-
       if (mirrors.length > 0) break;
 
-      // 2. GadgetsWeb / Taazabull JS token decoder
+      // 3. GadgetsWeb / Taazabull JS token decoder
       const gNext = decodeGadgetsToken(html);
       if (gNext && gNext !== cur && gNext !== fUrl) {
         cur = gNext;
@@ -325,7 +433,7 @@
         continue;
       }
 
-      // 3. HubCloud / GamerXYT / HBLinks / HubCDN next-hop extraction
+      // 4. Next hop (HubCloud / GamerXYT / HBLinks / HubCDN / Meta Refresh)
       let nxt = "";
       const reList = [
         /https?:\/\/gamerxyt\.com\/hubcloud\.php[^\s"'<>]+/i,
@@ -335,6 +443,7 @@
         /https?:\/\/(?:hubdrive|gdflix)\.[a-z]+\/[^\s"'<>]+/i,
         /var\s+(?:url|reurl|link)\s*=\s*['"](https?:\/\/[^'"]+)['"]/i,
         /location\.href\s*=\s*['"](https?:\/\/[^'"]+)['"]/i,
+        /content=["']\d+;\s*url=(https?:\/\/[^"']+)["']/i,
       ];
       for (const rx of reList) {
         const m = html.match(rx);
@@ -354,15 +463,82 @@
       break;
     }
 
-    // Never return empty if we have a valid host link — avoids infinite spinner!
     if (mirrors.length === 0 && bestHop && bestHop.startsWith("http")) {
       addMirror("Open Fast Server", bestHop);
     }
-    return mirrors;
+    return mirrors.slice(0, 5);
+  }
+
+  async function verifyTopNative(mvUrl) {
+    const target = normPostUrl(mvUrl);
+    const ck = "holo_vt_v6_" + target.slice(-80);
+    const cached = cGet(ck, 1200000);
+    if (cached && cached.top_links && cached.top_links.length) return cached;
+    if (inflight[ck]) return inflight[ck];
+
+    inflight[ck] = (async function() {
+      try {
+        const parsed = await fetchMovieNative(target);
+        const all = (parsed && Array.isArray(parsed.links)) ? parsed.links : [];
+        if (!all.length) return { top_links: [], backup_links: [], removed_dead: 0 };
+
+        // Pick best links per quality bucket (480p, 720p, 1080p, 4K), preferring fast hosts
+        const chosenIdx = new Set();
+        const topCands = [];
+        for (const qKey of ["480p", "720p", "1080p", "4K"]) {
+          let bestI = -1, bestScore = 99;
+          all.forEach(function(lk, idx) {
+            if (chosenIdx.has(idx)) return;
+            if (String(lk.quality || "").toLowerCase() === qKey.toLowerCase()) {
+              const sc = hostPriority(lk.url);
+              if (sc < bestScore) { bestScore = sc; bestI = idx; }
+            }
+          });
+          if (bestI >= 0) {
+            chosenIdx.add(bestI);
+            topCands.push(all[bestI]);
+          }
+        }
+
+        // For Web Series / Episode posts or if <3 standard buckets found, fill up to 5 top links
+        if (topCands.length < 3) {
+          for (let i = 0; i < all.length && topCands.length < 5; i++) {
+            if (!chosenIdx.has(i)) {
+              chosenIdx.add(i);
+              topCands.push(all[i]);
+            }
+          }
+        }
+
+        const backup_links = all.filter(function(_, idx) { return !chosenIdx.has(idx); });
+
+        // Resolve ALL top links IN PARALLEL on native 10-thread pool!
+        const top_links = await Promise.all(topCands.map(async function(lk) {
+          const mirrors = await resolveNative(lk.url);
+          return {
+            quality: lk.quality || lk.label || "Download",
+            label: lk.label || lk.quality || "Download",
+            extra: lk.extra || "",
+            size: lk.size || "",
+            url: lk.url,
+            mirrors: mirrors
+          };
+        }));
+
+        const resObj = { top_links: top_links, backup_links: backup_links, removed_dead: 0 };
+        if (top_links.length) cSet(ck, resObj);
+        return resObj;
+      } catch (_) {
+        return { top_links: [], backup_links: [], removed_dead: 0 };
+      } finally {
+        delete inflight[ck];
+      }
+    })();
+    return inflight[ck];
   }
 
   async function fetchLivePage(pg) {
-    const ck = "holo_p_v5_" + pg;
+    const ck = "holo_p_v6_" + pg;
     const cached = cGet(ck, 600000);
     if (cached && cached.length >= 10) return cached;
     if (inflight[ck]) return inflight[ck];
@@ -386,20 +562,18 @@
 
   function turboPreload(pg, items) {
     if (pg < 12) {
-      setTimeout(function() { fetchLivePage(pg + 1).catch(function(){}); }, 150);
-      setTimeout(function() { fetchLivePage(pg + 2).catch(function(){}); }, 600);
+      setTimeout(function() { fetchLivePage(pg + 1).catch(function(){}); }, 200);
     }
     if (Array.isArray(items) && items.length) {
-      items.slice(0, 8).forEach(function(it, idx) {
+      items.slice(0, 5).forEach(function(it, idx) {
         if (it.img) { try { var im = new Image(); im.src = it.img; } catch (_) {} }
         if (it.url) {
-          setTimeout(function() { fetchMovieNative(it.url).catch(function(){}); }, 250 + idx * 120);
+          setTimeout(function() { fetchMovieNative(it.url).catch(function(){}); }, 350 + idx * 180);
         }
       });
     }
   }
 
-  // Live Search-as-You-Type
   setTimeout(function() {
     rebrandUI();
     try {
@@ -425,7 +599,7 @@
       if (u.pathname === "/api/search") {
         const q = (u.searchParams.get("q") || "").trim();
         if (q.length < 2) return mkJson({ q: q, items: [] });
-        const ck = "holo_s_v5_" + q.toLowerCase();
+        const ck = "holo_s_v6_" + q.toLowerCase();
         const cached = cGet(ck, 600000);
         if (cached && cached.length) return mkJson({ q: q, items: cached });
         const su = SRCH + "?q=" + encodeURIComponent(q) + "&query_by=post_title&sort_by=sort_by_date:desc&limit=24&highlight_fields=none&use_cache=true&page=1";
@@ -449,8 +623,8 @@
             }
             if (items.length) {
               cSet(ck, items);
-              items.slice(0, 4).forEach(function(it, idx) {
-                setTimeout(function() { fetchMovieNative(it.url).catch(function(){}); }, 200 + idx * 150);
+              items.slice(0, 3).forEach(function(it, idx) {
+                setTimeout(function() { fetchMovieNative(it.url).catch(function(){}); }, 250 + idx * 180);
               });
             }
             return mkJson({ q: q, items: items });
@@ -461,7 +635,7 @@
 
       if (u.pathname === "/api/latest") {
         const pg = Math.max(1, parseInt(u.searchParams.get("page") || "1", 10) || 1);
-        const ck = "holo_p_v5_" + pg;
+        const ck = "holo_p_v6_" + pg;
         const cached = cGet(ck, 600000);
         if (cached && cached.length >= 10) {
           turboPreload(pg, cached);
@@ -480,13 +654,22 @@
           const parsed = await fetchMovieNative(mv);
           if (parsed) return mkJson(parsed);
         }
-        return mkJson({ title: "Movie", poster: "", source: mv, screenshots: [], links: [] });
+        return mkJson({ title: "Movie", poster: "", source: mv, imdb: "", screenshots: [], links: [] });
+      }
+
+      if (u.pathname === "/api/verify_top") {
+        const mv = (u.searchParams.get("url") || "").trim();
+        if (mv.startsWith("http")) {
+          const vt = await verifyTopNative(mv);
+          return mkJson(vt);
+        }
+        return mkJson({ top_links: [], backup_links: [], removed_dead: 0 });
       }
 
       if (u.pathname === "/api/resolve") {
         const ru = (u.searchParams.get("url") || "").trim();
         if (!ru.startsWith("http")) return mkJson({ mirrors: [] });
-        const ck = "holo_r_v5_" + ru.slice(-80);
+        const ck = "holo_r_v6_" + ru.slice(-80);
         const cached = cGet(ck, 900000);
         if (cached && cached.length) return mkJson({ mirrors: cached });
         const mirrors = await resolveNative(ru);
@@ -494,17 +677,24 @@
         return mkJson({ mirrors: mirrors });
       }
 
-      // Cap slow Worker-only endpoints to 3.5s max so Online HD Stream banner NEVER hangs
+      // Online Watch (/api/fn_check & /api/hp_resolve): NO 3.5s kill! Allow 25s + cache hits
       if (u.pathname === "/api/hp_resolve" || u.pathname === "/api/fn_check") {
+        const ck = "holo_ow_v6_" + u.pathname + "_" + u.search.slice(0, 120);
+        const cached = cGet(ck, 1800000);
+        if (cached) return mkJson(cached);
         const ctrl = new AbortController();
-        const tid = setTimeout(function() { ctrl.abort(); }, 3500);
+        const tid = setTimeout(function() { ctrl.abort(); }, 25000);
         try {
           const res = await origFetch(input, Object.assign({}, init || {}, { signal: ctrl.signal }));
           clearTimeout(tid);
+          if (res.ok) {
+            const j = await res.clone().json().catch(function(){ return null; });
+            if (j && (j.found || j.ok || j.m3u8_proxy || j.available)) cSet(ck, j);
+          }
           return res;
         } catch (_) {
           clearTimeout(tid);
-          return mkJson({ ok: false, found: false, streams: [], error: "timeout" });
+          return mkJson({ ok: false, found: false, available: false, error: "timeout" });
         }
       }
     } catch (_) {}
