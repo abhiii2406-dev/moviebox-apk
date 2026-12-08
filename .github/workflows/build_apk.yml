@@ -1,4 +1,4 @@
-name: Build HOLO TV v6 APK
+name: Build HOLO TV v7 APK
 
 on:
   push:
@@ -33,13 +33,13 @@ jobs:
         run: gradle assembleRelease --no-daemon
 
       - name: Rename APK
-        run: cp app/build/outputs/apk/release/app-release.apk "HOLO_TV_v6.apk"
+        run: cp app/build/outputs/apk/release/app-release.apk "HOLO_TV_v7.apk"
 
       - name: Publish Direct Download Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v6.0-holotv
-          name: "HOLO TV v6.0 (Instant verify_top + Online Watch Fix)"
-          files: "HOLO_TV_v6.apk"
+          tag_name: v7.0-holotv
+          name: "HOLO TV v7.0 (Binary-Verified Direct Links + Instant Stream Player)"
+          files: "HOLO_TV_v7.apk"
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
