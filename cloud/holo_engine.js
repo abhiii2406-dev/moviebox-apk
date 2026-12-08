@@ -1,12 +1,12 @@
-/* HOLO_ENGINE_V=9.0 */
+/* HOLO_ENGINE_V=9.1 */
 (function(){
-  if (window.__HOLO_TV_V9__) return;
-  window.__HOLO_TV_V9__ = true;
+  if (window.__HOLO_TV_V91__) return;
+  window.__HOLO_TV_V91__ = true;
 
-  // Clear older caches once so v9 fresh verified data loads cleanly
+  // Clear older download/movie caches once so fresh 480p/720p/1080p links load
   try {
     Object.keys(localStorage).forEach(function(k) {
-      if (/^(?:mb3_|holo_(?:m|vt|p|s|r|ow|fn|hp)_v[1-8]_)/.test(k)) localStorage.removeItem(k);
+      if (/^(?:mb3_|holo_(?:m|vt|p|s|r|ow|fn|hp)_v(?:[1-9]|90)_)/.test(k)) localStorage.removeItem(k);
     });
   } catch (_) {}
 
@@ -26,13 +26,39 @@
   }
 
   const BASE = "https://new17.hdhub4u.cl";
-  const HP_BASE = "https://hdplay4u.tv";
   const SRCH = "https://search.pingora.fyi/collections/post/documents/search";
-  const origFetch = window.fetch.bind(window);
+  const origFetch = window.__HOLO_ORIG_FETCH__ || window.fetch.bind(window);
+  window.__HOLO_ORIG_FETCH__ = origFetch;
+
   const pending = {};
   const vPending = {};
   const inflight = {};
   let seq = 0;
+
+  // Concurrency limiter: timer starts ONLY after a slot is acquired (prevents queue timeouts!)
+  function makeQueue(limit) {
+    let active = 0;
+    const q = [];
+    function next() {
+      if (active >= limit || !q.length) return;
+      active++;
+      const item = q.shift();
+      Promise.resolve().then(item.fn).then(
+        function(res) { active--; next(); item.resolve(res); },
+        function(err) { active--; next(); item.reject(err); }
+      );
+    }
+    return function(fn) {
+      return new Promise(function(resolve, reject) {
+        q.push({ fn: fn, resolve: resolve, reject: reject });
+        next();
+      });
+    };
+  }
+
+  const netQueue = makeQueue(8);
+  const probeQueue = makeQueue(6);
+  const bucketQueue = makeQueue(3);
 
   function rebrandUI() {
     try {
@@ -73,46 +99,51 @@
   };
 
   function nativeGet(url, ref, ms, isBg) {
-    return new Promise(function(resolve) {
-      if (!window.AndroidBridge || !window.AndroidBridge.fetchAsync) {
-        return resolve({ ok: false, status: 0, finalUrl: url, text: "" });
-      }
-      const id = "r_" + (++seq) + "_" + Date.now();
-      const timer = setTimeout(function() {
-        if (pending[id]) {
-          delete pending[id];
-          resolve({ ok: false, status: 408, finalUrl: url, text: "" });
+    const run = function() {
+      return new Promise(function(resolve) {
+        if (!window.AndroidBridge || !window.AndroidBridge.fetchAsync) {
+          return resolve({ ok: false, status: 0, finalUrl: url, text: "" });
         }
-      }, ms || 7000);
-      pending[id] = function(res) {
-        clearTimeout(timer);
-        resolve(res);
-      };
-      if (isBg && window.AndroidBridge.fetchBgAsync) {
-        window.AndroidBridge.fetchBgAsync(id, url, ref || "");
-      } else {
-        window.AndroidBridge.fetchAsync(id, url, ref || "");
-      }
-    });
+        const id = "r_" + (++seq) + "_" + Date.now();
+        const timer = setTimeout(function() {
+          if (pending[id]) {
+            delete pending[id];
+            resolve({ ok: false, status: 408, finalUrl: url, text: "" });
+          }
+        }, ms || 7500);
+        pending[id] = function(res) {
+          clearTimeout(timer);
+          resolve(res);
+        };
+        if (isBg && window.AndroidBridge.fetchBgAsync) {
+          window.AndroidBridge.fetchBgAsync(id, url, ref || "");
+        } else {
+          window.AndroidBridge.fetchAsync(id, url, ref || "");
+        }
+      });
+    };
+    return isBg ? run() : netQueue(run);
   }
 
   function verifyMedia(url, ref, ms) {
-    return new Promise(function(resolve) {
-      if (!window.AndroidBridge || !window.AndroidBridge.verifyMediaAsync) {
-        return resolve({ ok: false, finalUrl: url, sizeStr: "", mime: "" });
-      }
-      const id = "v_" + (++seq) + "_" + Date.now();
-      const timer = setTimeout(function() {
-        if (vPending[id]) {
-          delete vPending[id];
-          resolve({ ok: false, finalUrl: url, sizeStr: "", mime: "" });
+    return probeQueue(function() {
+      return new Promise(function(resolve) {
+        if (!window.AndroidBridge || !window.AndroidBridge.verifyMediaAsync) {
+          return resolve({ ok: false, finalUrl: url, sizeStr: "", mime: "" });
         }
-      }, ms || 5800);
-      vPending[id] = function(res) {
-        clearTimeout(timer);
-        resolve(res || { ok: false });
-      };
-      window.AndroidBridge.verifyMediaAsync(id, url, ref || "");
+        const id = "v_" + (++seq) + "_" + Date.now();
+        const timer = setTimeout(function() {
+          if (vPending[id]) {
+            delete vPending[id];
+            resolve({ ok: false, finalUrl: url, sizeStr: "", mime: "" });
+          }
+        }, ms || 6500);
+        vPending[id] = function(res) {
+          clearTimeout(timer);
+          resolve(res || { ok: false });
+        };
+        window.AndroidBridge.verifyMediaAsync(id, url, ref || "");
+      });
     });
   }
 
@@ -168,25 +199,10 @@
     } catch (_) { return ""; }
   }
 
-  function unsealPa4u(val, key) {
-    try {
-      const k = key || "pa4u-stream-seal-v1";
-      const raw = safeAtob(val);
-      if (!raw) return "";
-      let out = "";
-      for (let i = 0; i < raw.length; i++) {
-        out += String.fromCharCode(raw.charCodeAt(i) ^ k.charCodeAt(i % k.length));
-      }
-      if (/^https?:\/\//i.test(out.trim())) return out.trim();
-      const rev = out.split("").reverse().join("").trim();
-      if (/^https?:\/\//i.test(rev)) return rev;
-    } catch (_) {}
-    return "";
-  }
-
   function decodeGadgetsToken(html) {
     try {
-      const m = html.match(/s\s*\(\s*['"]o['"]\s*,\s*['"]([^'"]{16,})['"]/i);
+      const m = html.match(/s\s*\(\s*['"]o['"]\s*,\s*['"]([^'"]{16,})['"]/i)
+        || html.match(/ck\s*\(\s*['"]_wp_http_\d*['"]\s*,\s*['"]([^'"]{16,})['"]/i);
       if (!m) return "";
       let step1 = safeAtob(m[1]);
       if (!step1) return "";
@@ -198,7 +214,7 @@
         for (const s of [c, dec, rot13(dec)]) {
           if (!s) continue;
           const hm = s.match(/https?:\/\/[^\s"'<>\\]+/i);
-          if (hm && !/gadgetsweb|taazabull/i.test(hm[0])) return hm[0];
+          if (hm && !/gadgetsweb|taazabull|cryptoinsights/i.test(hm[0])) return hm[0];
           if (s.trim().startsWith("{")) {
             try {
               const obj = JSON.parse(s);
@@ -282,13 +298,12 @@
     if (/\bhindi\b/i.test(combo) && /\benglish|dual\b/i.test(combo)) tags.push("Dual Audio");
     else if (/\bhindi\b/i.test(combo)) tags.push("Hindi");
     let extra = tags.join(" • ");
-    if (!extra && aText && aText.toLowerCase() !== quality.toLowerCase() && !/^(download|watch|links?)$/i.test(aText)) {
+    if (!extra && aText && aText.toLowerCase() !== quality.toLowerCase() && !/^(download|watch|links?|hubcloud|hubdrive|drive)$/i.test(aText)) {
       extra = aText.slice(0, 36);
     }
     return extra;
   }
 
-  // Linear DOM Walk Parser: accurately tracks 480p / 720p / 1080p / 4K and EP 1..N headings
   function parseMoviePage(html, pageUrl) {
     const doc = new DOMParser().parseFromString(html, "text/html");
     const h1 = doc.querySelector("h1.page-title, h1.entry-title, h1, title");
@@ -326,22 +341,24 @@
 
     const links = [];
     const seenL = new Set();
-    const hostRe = /(hubcloud|hubcdn|hubdrive|hblinks|gdflix|gdtot|filepress|pixeldrain|gadgetsweb|taazabull|crypto|vcloud|fastdl|drive\.|gofile|stream|watch|download|hdstream)/i;
+    const hostRe = /(hubcloud|hubcdn|hubdrive|hblinks|gdflix|gdtot|filepress|pixeldrain|gadgetsweb|taazabull|crypto|vcloud|fastdl|drive\.|gofile|stream|watch|download|hdstream|homedecomponent|techyboy|bloggingvector)/i;
 
     let ctxQ = "", ctxSz = "", ctxEp = 0, ctxRaw = "";
     const elements = body.querySelectorAll("h1, h2, h3, h4, h5, h6, p, div, li, a");
     elements.forEach(function(el) {
       const tag = (el.tagName || "").toUpperCase();
       if (tag !== "A") {
-        // Only update heading context from leaf-ish blocks (not giant wrapper divs)
+        // Only update heading context from leaf-ish blocks (skip big container divs)
+        if (tag === "DIV" && el.querySelector("h1,h2,h3,h4,h5,p,div")) return;
         const ownTxt = cleanT(el.textContent || "");
-        if (ownTxt.length >= 3 && ownTxt.length <= 180) {
+        if (ownTxt.length >= 3 && ownTxt.length <= 170) {
           const q = detectQuality(ownTxt);
           const ep = detectEpisode(ownTxt);
           if (q) {
             ctxQ = q;
-            ctxSz = detectSize(ownTxt) || ctxSz;
+            ctxSz = detectSize(ownTxt) || "";
             ctxRaw = ownTxt;
+            if (!ep) ctxEp = 0; // Reset episode context when entering a quality pack section
           }
           if (ep > 0) {
             ctxEp = ep;
@@ -368,16 +385,18 @@
       const localSz = detectSize(aText + " " + safeParent);
 
       const epNum = localEp || ctxEp;
-      let quality = localQ || (localEp ? ("EP " + localEp) : "") || ctxQ || (epNum ? ("EP " + epNum) : "");
-      if (!quality) quality = /\b(?:zip|pack|complete|season)\b/i.test(combo) ? "Pack" : (aText || "Download").slice(0, 22);
+      const isPack = /\b(?:zip|pack|complete)\b/i.test(aText + " " + safeParent + " " + ctxRaw);
+      let quality = localQ || (ctxQ && (!localEp || isPack) ? ctxQ : "") || (epNum ? ("EP " + epNum) : "");
+      if (!quality) quality = isPack ? "Pack" : (aText || "Download").slice(0, 22);
 
       const size = localSz || ctxSz || "";
-      const extra = buildExtraTags(combo, quality, epNum, aText);
+      const extra = buildExtraTags(combo, quality, isPack ? 0 : epNum, aText);
       const label = (quality + (extra ? " • " + extra : "")).slice(0, 72);
 
       links.push({
         quality: quality,
-        ep: epNum,
+        ep: isPack ? 0 : epNum,
+        isPack: isPack,
         label: label,
         title: label,
         extra: extra,
@@ -391,13 +410,13 @@
 
   async function fetchMovieNative(mvUrl, isBg) {
     const target = normPostUrl(mvUrl);
-    const ck = "holo_m_v9_" + target.slice(-80);
+    const ck = "holo_m_v91_" + target.slice(-80);
     const cached = cGet(ck, 1800000);
     if (cached && ((cached.links && cached.links.length) || cached.poster)) return cached;
     if (inflight[ck]) return inflight[ck];
     inflight[ck] = (async function() {
       try {
-        const nr = await nativeGet(target, BASE + "/", 7000, isBg);
+        const nr = await nativeGet(target, BASE + "/", 7500, isBg);
         if (nr.ok && nr.text) {
           const parsed = parseMoviePage(nr.text, target);
           if (parsed.links.length > 0 || parsed.poster) {
@@ -417,7 +436,7 @@
     if (/pixeldrain/i.test(u)) return 2;
     if (/hblinks/i.test(u)) return 3;
     if (/hubcdn|vcloud/i.test(u)) return 4;
-    if (/gadgetsweb|taazabull/i.test(u)) return 5;
+    if (/gadgetsweb|taazabull|homedecomponent|techyboy|bloggingvector/i.test(u)) return 5;
     if (/hubdrive|gdflix/i.test(u)) return 6;
     return 9;
   }
@@ -447,7 +466,7 @@
     if (!uniq.length) return [];
 
     const probed = await Promise.all(uniq.map(async function(c) {
-      const v = await verifyMedia(c.url, ref || "", 5200);
+      const v = await verifyMedia(c.url, ref || "", 6000);
       return { cand: c, v: v };
     }));
 
@@ -467,33 +486,57 @@
     return out;
   }
 
+  function findNextHopFromDom(html, curUrl, fUrl) {
+    try {
+      const pdoc = new DOMParser().parseFromString(html, "text/html");
+      // 1. Explicit HubCloud / Generator button (#download or hubcloud.php on ANY domain!)
+      const dlBtn = pdoc.querySelector("a#download[href], a.btn[href*='hubcloud.php'], a[href*='hubcloud.php']");
+      if (dlBtn) {
+        const h = new URL(dlBtn.getAttribute("href"), fUrl).href;
+        if (h && h !== curUrl && h !== fUrl) return h;
+      }
+      // 2. Any anchor with "Generate Direct Download Link" or known host domains
+      const anchors = Array.from(pdoc.querySelectorAll("a[href]"));
+      for (const a of anchors) {
+        const rawH = (a.getAttribute("href") || "").trim().replace(/&amp;/g, "&");
+        if (!rawH || rawH.startsWith("#") || rawH.startsWith("javascript:")) continue;
+        let h = rawH;
+        try { h = new URL(rawH, fUrl).href; } catch (_) {}
+        if (!h.startsWith("http") || h === curUrl || h === fUrl) continue;
+        if (/hdhub4u|t\.me|telegram|whatsapp|instagram|facebook|twitter|buzzheavier|zipdisk/i.test(h)) continue;
+        const tx = cleanT(a.textContent || "");
+        if (/generate\s+direct\s+download|direct\s+download\s+link|hubcloud\.php|gamerxyt/i.test(tx + " " + h)) {
+          return h;
+        }
+      }
+    } catch (_) {}
+    return "";
+  }
+
   async function resolveNativeVerified(startUrl, depth) {
     const d = depth || 0;
-    const t0 = Date.now();
     let cur = String(startUrl || "").replace(/&amp;/g, "&").trim();
     const b64u = decodeB64ParamUrl(cur);
     if (b64u) cur = b64u;
     let bestRef = cur;
 
-    for (let hop = 0; hop < 6; hop++) {
-      if (Date.now() - t0 > 8500) break;
-
+    for (let hop = 0; hop < 7; hop++) {
       if (/\.(mp4|mkv|zip)(\?|$)/i.test(cur) || /googleusercontent\.com|pixeldrain\.(?:com|dev)\/(?:api\/file|u\/)|r2\.dev|fsl\.gigabytes|workers\.dev\/dl/i.test(cur)) {
         return await verifyAndFilterCandidates([{ url: cur, tx: "Direct" }], bestRef);
       }
 
-      let nr = await nativeGet(cur, bestRef, 4500, false);
+      let nr = await nativeGet(cur, bestRef, 6000, false);
       if (!nr.ok || !nr.text) break;
       let html = nr.text;
       let fUrl = nr.finalUrl || cur;
       bestRef = fUrl;
 
       if (/location\.reload|document\.cookie/i.test(html) && html.length < 15000 && !/hubcloud\.php|pixeldrain|googleusercontent/i.test(html)) {
-        const nr2 = await nativeGet(fUrl, fUrl, 4000, false);
+        const nr2 = await nativeGet(fUrl, fUrl, 5000, false);
         if (nr2.ok && nr2.text) { html = nr2.text; fUrl = nr2.finalUrl || fUrl; bestRef = fUrl; }
       }
 
-      // Special multi-host fan-out for hblinks pages (try top 2 hosts in parallel!)
+      // Multi-host fan-out for hblinks pages (sequential top 2 hosts to avoid pool flooding!)
       if (d === 0 && /hblinks\./i.test(fUrl)) {
         const hbLinks = [];
         const seenHb = new Set();
@@ -503,37 +546,32 @@
           if (!seenHb.has(cu) && !/telegram|whatsapp/i.test(cu)) { seenHb.add(cu); hbLinks.push(cu); }
         });
         hbLinks.sort(function(a, b) { return hostPriority(a) - hostPriority(b); });
-        if (hbLinks.length > 0) {
-          const raceRes = await Promise.all(hbLinks.slice(0, 2).map(function(u) {
-            return resolveNativeVerified(u, 1);
-          }));
-          const merged = [], seenM = new Set();
-          raceRes.forEach(function(arr) {
-            (arr || []).forEach(function(m) {
-              if (m && m.url && !seenM.has(m.url)) { seenM.add(m.url); merged.push(m); }
-            });
-          });
-          if (merged.length > 0) return merged.slice(0, 3);
+        for (const u of hbLinks.slice(0, 2)) {
+          const res = await resolveNativeVerified(u, 1);
+          if (res && res.length > 0) return res;
         }
+        return [];
       }
 
       const rawCands = [];
 
-      if (/gamerxyt|hubcloud\.php/i.test(fUrl) || /fsl\s*server|pixelserver|10gbps|download\s*file/i.test(html)) {
+      // 1. Final server mirror buttons (GamerXYT / HubCloud.php / Carnewz / etc.)
+      if (/hubcloud\.php|gamerxyt|fsl\s*server|pixelserver|10gbps|download\s*file/i.test(fUrl + " " + html)) {
         try {
           const pdoc = new DOMParser().parseFromString(html, "text/html");
           pdoc.querySelectorAll("a[href]").forEach(function(a) {
             const h = (a.getAttribute("href") || "").trim().replace(/&amp;/g, "&");
             const tx = cleanT(a.textContent || "");
             if (!h || !h.startsWith("http")) return;
-            if (/buzz|zipdisk|telegram|t\.me|whatsapp|hdhub4u|gamerxyt|hubcloud\.php|javascript:|#/i.test(h + " " + tx)) return;
-            if (/fsl|pixeldrain|googleusercontent|r2\.dev|workers\.dev|gpdl|cdn|dl\.|drive/i.test(h) || /(fsl|pixel|10gbps|direct|download\s*file|cloud)/i.test(tx)) {
+            if (/buzz|zipdisk|telegram|t\.me|whatsapp|hdhub4u|hubcloud\.php|javascript:|#/i.test(h + " " + tx)) return;
+            if (/fsl|pixeldrain|googleusercontent|r2\.dev|workers\.dev|gpdl|cdn|dl\.|drive|gigabytes/i.test(h) || /(fsl|pixel|10gbps|direct|download\s*file|cloud)/i.test(tx)) {
               rawCands.push({ url: h, tx: tx });
             }
           });
         } catch (_) {}
       }
 
+      // 2. Direct binary URLs in HTML
       const directRe = /https?:\/\/(?:video-downloads\.googleusercontent\.com|[^\s"'<>]+?\.r2\.dev\/[^\s"'<>]+|[^\s"'<>]*fsl[^\s"'<>]+|pixeldrain\.(?:com|dev)\/(?:api\/file|u)\/[A-Za-z0-9_-]+|[^\s"'<>]+?\.(?:mp4|mkv|zip)(?:\?[^\s"'<>]*)?)[^\s"'<>]*/gi;
       (html.match(directRe) || []).forEach(function(u) { rawCands.push({ url: u, tx: "" }); });
 
@@ -541,24 +579,22 @@
         const verified = await verifyAndFilterCandidates(rawCands, bestRef);
         if (verified.length > 0) return verified;
 
-        if (Date.now() - t0 < 7800) {
-          const unwrapped = [];
-          await Promise.all(rawCands.slice(0, 3).map(async function(c) {
-            const r2 = await nativeGet(c.url, bestRef, 3200, false);
-            if (!r2.ok || !r2.text) return;
-            const m2 = r2.text.match(/https?:\/\/(?:video-downloads\.googleusercontent\.com|[^\s"'<>]+?\.r2\.dev\/[^\s"'<>]+|[^\s"'<>]*fsl[^\s"'<>]+|pixeldrain\.(?:com|dev)\/api\/file\/[A-Za-z0-9_-]+|[^\s"'<>]+?\.(?:mp4|mkv|zip)(?:\?[^\s"'<>]*)?)[^\s"'<>]*/gi) || [];
-            m2.forEach(function(u) { unwrapped.push({ url: u, tx: c.tx }); });
-            const vm = r2.text.match(/(?:var\s+(?:url|reurl|link)|location\.href)\s*=\s*['"](https?:\/\/[^'"]+)['"]/i);
-            if (vm) unwrapped.push({ url: vm[1], tx: c.tx });
-          }));
-          if (unwrapped.length) {
-            const v2 = await verifyAndFilterCandidates(unwrapped, bestRef);
-            if (v2.length > 0) return v2;
-          }
+        const unwrapped = [];
+        for (const c of rawCands.slice(0, 2)) {
+          const r2 = await nativeGet(c.url, bestRef, 4500, false);
+          if (!r2.ok || !r2.text) continue;
+          const m2 = r2.text.match(/https?:\/\/(?:video-downloads\.googleusercontent\.com|[^\s"'<>]+?\.r2\.dev\/[^\s"'<>]+|[^\s"'<>]*fsl[^\s"'<>]+|pixeldrain\.(?:com|dev)\/api\/file\/[A-Za-z0-9_-]+|[^\s"'<>]+?\.(?:mp4|mkv|zip)(?:\?[^\s"'<>]*)?)[^\s"'<>]*/gi) || [];
+          m2.forEach(function(u) { unwrapped.push({ url: u, tx: c.tx }); });
+          const vm = r2.text.match(/(?:var\s+(?:url|reurl|link)|location\.href)\s*=\s*['"](https?:\/\/[^'"]+)['"]/i);
+          if (vm) unwrapped.push({ url: vm[1], tx: c.tx });
         }
-        return [];
+        if (unwrapped.length) {
+          const v2 = await verifyAndFilterCandidates(unwrapped, bestRef);
+          if (v2.length > 0) return v2;
+        }
       }
 
+      // 3. GadgetsWeb / Taazabull token decoder
       const gNext = decodeGadgetsToken(html);
       if (gNext && gNext !== cur && gNext !== fUrl) {
         cur = gNext;
@@ -566,24 +602,26 @@
         continue;
       }
 
-      let nxt = "";
-      const reList = [
-        /https?:\/\/gamerxyt\.com\/hubcloud\.php[^\s"'<>]+/i,
-        /https?:\/\/[^\s"'<>]*hubcloud\.[a-z]+\/[^\s"'<>]*(?:hubcloud\.php|drive|video)[^\s"'<>]*/i,
-        /https?:\/\/(?:hubcloud|vcloud|hubcdn)\.[a-z]+\/[^\s"'<>]+/i,
-        /https?:\/\/hblinks\.[a-z]+\/[^\s"'<>]+/i,
-        /https?:\/\/(?:hubdrive|gdflix)\.[a-z]+\/[^\s"'<>]+/i,
-        /var\s+(?:url|reurl|link)\s*=\s*['"](https?:\/\/[^'"]+)['"]/i,
-        /location\.href\s*=\s*['"](https?:\/\/[^'"]+)['"]/i,
-        /content=["']\d+;\s*url=(https?:\/\/[^"']+)["']/i,
-      ];
-      for (const rx of reList) {
-        const m = html.match(rx);
-        if (m) {
-          const cand = (m[1] || m[0]).replace(/&amp;/g, "&").trim();
-          if (cand && cand !== cur && cand !== fUrl && !/hdhub4u|t\.me|telegram|whatsapp/i.test(cand)) {
-            nxt = cand;
-            break;
+      // 4. Universal DOM next-hop (catches ANY new HubCloud/Generator domain!)
+      let nxt = findNextHopFromDom(html, cur, fUrl);
+      if (!nxt) {
+        const reList = [
+          /https?:\/\/[^\s"'<>]+?\/hubcloud\.php[^\s"'<>]*/i,
+          /https?:\/\/(?:hubcloud|vcloud|hubcdn)\.[a-z0-9.-]+\/[^\s"'<>]+/i,
+          /https?:\/\/hblinks\.[a-z0-9.-]+\/[^\s"'<>]+/i,
+          /https?:\/\/(?:hubdrive|gdflix)\.[a-z0-9.-]+\/[^\s"'<>]+/i,
+          /var\s+(?:url|reurl|link)\s*=\s*['"](https?:\/\/[^'"]+)['"]/i,
+          /location\.href\s*=\s*['"](https?:\/\/[^'"]+)['"]/i,
+          /content=["']\d+;\s*url=(https?:\/\/[^"']+)["']/i,
+        ];
+        for (const rx of reList) {
+          const m = html.match(rx);
+          if (m) {
+            const cand = (m[1] || m[0]).replace(/&amp;/g, "&").trim();
+            if (cand && cand !== cur && cand !== fUrl && !/hdhub4u|t\.me|telegram|whatsapp/i.test(cand)) {
+              nxt = cand;
+              break;
+            }
           }
         }
       }
@@ -598,119 +636,9 @@
     return [];
   }
 
-  function withCap(promise, ms, fallbackVal) {
-    return Promise.race([
-      promise,
-      new Promise(function(resolve) { setTimeout(function() { resolve(fallbackVal); }, ms); })
-    ]);
-  }
-
-  // ---- Phone-Side Online Watch Resolver (hdplay4u.tv + Cinemeta + 127.0.0.1 Proxy) ----
-  async function findImdbViaCinemeta(title, isSeries) {
-    try {
-      const cleanName = cleanT(title)
-        .replace(/\(?\b(?:19|20)\d{2}\b\)?/g, "")
-        .replace(/\b(?:season\s*\d+|s\d+|hindi|english|dual\s*audio|web-?dl|bluray|ds4k|4k|1080p|720p|480p|full\s*movie|all\s*episodes|hevc|x264|10bit).*$/i, "")
-        .replace(/[:|[\]()]+/g, " ")
-        .replace(/\s+/g, " ")
-        .trim();
-      if (cleanName.length < 2) return "";
-      const types = isSeries ? ["series", "movie"] : ["movie", "series"];
-      for (const mt of types) {
-        const u = "https://v3-cinemeta.strem.io/catalog/" + mt + "/top/search=" + encodeURIComponent(cleanName) + ".json";
-        const nr = await nativeGet(u, "", 4500, false);
-        if (nr.ok && nr.text) {
-          try {
-            const j = JSON.parse(nr.text);
-            const metas = Array.isArray(j && j.metas) ? j.metas : [];
-            if (metas.length && metas[0].imdb_id) return metas[0].imdb_id;
-            if (metas.length && metas[0].id && /^tt\d+/.test(metas[0].id)) return metas[0].id;
-          } catch (_) {}
-        }
-      }
-    } catch (_) {}
-    return "";
-  }
-
-  function extractM3u8FromHdplayHtml(html) {
-    if (!html) return "";
-    // 1. Direct m3u8 / master.txt / playlist URLs
-    const directM = html.match(/https?:\/\/[^\s"'<>\\]+?(?:\.m3u8|master\.txt|playlist\.m3u8)[^\s"'<>\\]*/i);
-    if (directM) return directM[0].replace(/\\\//g, "/").replace(/&amp;/g, "&");
-
-    // 2. Sealed stream token (unseal)
-    const sealM = html.match(/(?:unseal|video_url|m3u8_url|stream_url|file)\s*(?:\(|[:=])\s*['"]([A-Za-z0-9+/=_-]{24,})['"]/i);
-    if (sealM) {
-      const un = unsealPa4u(sealM[1], "pa4u-stream-seal-v1");
-      if (un) return un;
-      const plain = safeAtob(sealM[1]);
-      if (/^https?:\/\//i.test(plain.trim())) return plain.trim();
-    }
-
-    // 3. JSON streams/sources field
-    const srcM = html.match(/["'](?:m3u8_url|video_url|file|source|url)["']\s*:\s*["'](https?:\\?\/\\?\/[^"']+)["']/i);
-    if (srcM) {
-      const u = srcM[1].replace(/\\\//g, "/").replace(/&amp;/g, "&");
-      if (/m3u8|master|stream|hls|cdn|video/i.test(u) && !/hdplay4u\.tv\/(?:watch|movie|series)/i.test(u)) return u;
-    }
-    return "";
-  }
-
-  async function resolveOnlineWatchNative(title, raw, imdbIn, sIn, eIn) {
-    const proxyBase = (window.AndroidBridge && window.AndroidBridge.getProxyBase) ? window.AndroidBridge.getProxyBase() : "";
-    if (!proxyBase) return null;
-
-    const fullText = (title || "") + " " + (raw || "");
-    const isSeries = Boolean(sIn || eIn || /\b(?:season\s*\d+|s0?\d+|series|all\s*episodes|episode\s*\d+)\b/i.test(fullText));
-    const season = parseInt(sIn || (fullText.match(/\b(?:season|s)\s*0?(\d{1,2})\b/i) || [])[1] || "1", 10) || 1;
-    const episode = parseInt(eIn || "1", 10) || 1;
-
-    let imdb = (imdbIn || "").trim();
-    if (!/^tt\d{6,9}$/i.test(imdb)) {
-      imdb = await findImdbViaCinemeta(title || raw || "", isSeries);
-    }
-    if (!imdb) return null;
-
-    const si = String(season).padStart(2, "0");
-    const ei = String(episode).padStart(2, "0");
-    const cands = isSeries ? [
-      HP_BASE + "/series/" + imdb + "/s-" + si + "/ep-" + ei,
-      HP_BASE + "/series/" + imdb + "/s-" + season + "/ep-" + episode,
-      HP_BASE + "/watch/" + imdb + "/s-" + si + "/ep-" + ei,
-      HP_BASE + "/watch/" + imdb + "?s=" + season + "&e=" + episode
-    ] : [
-      HP_BASE + "/watch/" + imdb,
-      HP_BASE + "/movie/" + imdb
-    ];
-
-    // Race first 2 candidate URLs in parallel on phone!
-    const pages = await Promise.all(cands.slice(0, 2).map(function(u) {
-      return nativeGet(u, HP_BASE + "/", 5500, false);
-    }));
-    for (const p of pages) {
-      if (p.ok && p.text) {
-        const m3u8 = extractM3u8FromHdplayHtml(p.text);
-        if (m3u8) {
-          const proxyUrl = proxyBase + "/hls?u=" + encodeURIComponent(m3u8) + "&ref=" + encodeURIComponent(HP_BASE + "/");
-          return {
-            found: true,
-            ok: true,
-            title: title || raw || "HOLO TV",
-            imdb_id: imdb,
-            is_series: isSeries,
-            season: isSeries ? season : null,
-            episode: isSeries ? episode : null,
-            m3u8_proxy: proxyUrl
-          };
-        }
-      }
-    }
-    return null;
-  }
-
   async function verifyTopNative(mvUrl) {
     const target = normPostUrl(mvUrl);
-    const ck = "holo_vt_v9_" + target.slice(-80);
+    const ck = "holo_vt_v91_" + target.slice(-80);
     const cached = cGet(ck, 1800000);
     if (cached && cached.top_links && cached.top_links.length) return cached;
     if (inflight[ck]) return inflight[ck];
@@ -724,55 +652,45 @@
         const chosenIdx = new Set();
         const buckets = [];
 
-        // Check if this page is primarily Episode-by-Episode (like Dark S1 EP 1..7)
-        const epMap = {};
-        all.forEach(function(lk, idx) {
-          if (lk.ep > 0) {
-            if (!epMap[lk.ep]) epMap[lk.ep] = [];
-            epMap[lk.ep].push({ lk: lk, idx: idx, sc: hostPriority(lk.url) });
+        // 1. ALWAYS collect clean 480p / 720p / 1080p / 4K buckets first (exact Telegram Mini App order!)
+        for (const qKey of ["480p", "720p", "1080p", "4K"]) {
+          const matches = [];
+          all.forEach(function(lk, idx) {
+            if (!chosenIdx.has(idx) && String(lk.quality || "").toLowerCase() === qKey.toLowerCase()) {
+              matches.push({ lk: lk, idx: idx, sc: (lk.isPack ? 0 : 1) * 10 + hostPriority(lk.url) });
+            }
+          });
+          matches.sort(function(a, b) { return a.sc - b.sc; });
+          if (matches.length) {
+            const pick = matches.slice(0, 3);
+            pick.forEach(function(p) { chosenIdx.add(p.idx); });
+            buckets.push({ titleOverride: qKey, cands: pick.map(function(p) { return p.lk; }) });
           }
-        });
-        const epNums = Object.keys(epMap).map(Number).sort(function(a, b) { return a - b; });
+        }
 
-        // Standard quality buckets (480p, 720p, 1080p, 4K)
-        const stdQualities = ["480p", "720p", "1080p", "4K"];
-        if (epNums.length >= 3) {
-          // Episode series: include up to 10 episodes (all available episodes!)
-          epNums.slice(0, 10).forEach(function(ep) {
+        // 2. If page has NO standard 480p/720p/1080p packs (e.g. episode-only series), group by Episodes
+        if (buckets.length < 2) {
+          const epMap = {};
+          all.forEach(function(lk, idx) {
+            if (!chosenIdx.has(idx) && lk.ep > 0) {
+              if (!epMap[lk.ep]) epMap[lk.ep] = [];
+              epMap[lk.ep].push({ lk: lk, idx: idx, sc: hostPriority(lk.url) });
+            }
+          });
+          Object.keys(epMap).map(Number).sort(function(a, b) { return a - b; }).slice(0, 8).forEach(function(ep) {
             const list = epMap[ep].sort(function(a, b) { return a.sc - b.sc; });
             const pick = list.slice(0, 2);
             pick.forEach(function(p) { chosenIdx.add(p.idx); });
-            buckets.push({
-              titleOverride: "EP " + ep,
-              cands: pick.map(function(p) { return p.lk; })
-            });
+            buckets.push({ titleOverride: "EP " + ep, cands: pick.map(function(p) { return p.lk; }) });
           });
-        } else {
-          // Movie / Season Pack: get ALL 4 qualities (480p, 720p, 1080p, 4K), 3 hosts per quality
-          for (const qKey of stdQualities) {
-            const matches = [];
-            all.forEach(function(lk, idx) {
-              if (!chosenIdx.has(idx) && String(lk.quality || "").toLowerCase() === qKey.toLowerCase()) {
-                matches.push({ lk: lk, idx: idx, sc: hostPriority(lk.url) });
-              }
-            });
-            matches.sort(function(a, b) { return a.sc - b.sc; });
-            if (matches.length) {
-              const pick = matches.slice(0, 3);
-              pick.forEach(function(p) { chosenIdx.add(p.idx); });
-              buckets.push({
-                titleOverride: qKey,
-                cands: pick.map(function(p) { return p.lk; })
-              });
-            }
-          }
-          // Fill if fewer than 3 buckets found
-          if (buckets.length < 3) {
-            for (let i = 0; i < all.length && buckets.length < 5; i++) {
-              if (!chosenIdx.has(i)) {
-                chosenIdx.add(i);
-                buckets.push({ titleOverride: "", cands: [all[i]] });
-              }
+        }
+
+        // 3. Last resort if still < 3 buckets
+        if (buckets.length < 3) {
+          for (let i = 0; i < all.length && buckets.length < 5; i++) {
+            if (!chosenIdx.has(i)) {
+              chosenIdx.add(i);
+              buckets.push({ titleOverride: "", cands: [all[i]] });
             }
           }
         }
@@ -780,45 +698,27 @@
         const backup_links = all.filter(function(_, idx) { return !chosenIdx.has(idx); });
         let removed_dead = 0;
 
-        // PARALLEL RACING: race all buckets AND all candidate hosts inside each bucket simultaneously!
-        const resolvedList = await Promise.all(buckets.map(async function(bk) {
-          const hostResults = await Promise.all(bk.cands.map(function(lk) {
-            return withCap(resolveNativeVerified(lk.url, 0), 9000, []).then(function(ms) {
-              return { lk: lk, mirrors: ms || [] };
-            });
-          }));
-
-          const mergedMirrors = [], seenU = new Set(), seenKind = new Set();
-          let winnerLk = bk.cands[0];
-          for (const hr of hostResults) {
-            if (hr.mirrors.length > 0) {
-              if (mergedMirrors.length === 0) winnerLk = hr.lk;
-              for (const m of hr.mirrors) {
-                const k = (m.label || "").split("•")[0].trim();
-                if (!seenU.has(m.url) && !seenKind.has(k)) {
-                  seenU.add(m.url);
-                  seenKind.add(k);
-                  mergedMirrors.push(m);
-                  if (mergedMirrors.length >= 3) break;
-                }
+        // Controlled concurrency: max 3 buckets at once, sequential fallback inside each bucket -> ZERO timeout storms!
+        const resolvedList = await Promise.all(buckets.map(function(bk) {
+          return bucketQueue(async function() {
+            for (const lk of bk.cands) {
+              const mirrors = await resolveNativeVerified(lk.url, 0);
+              if (mirrors && mirrors.length > 0) {
+                const bestSz = lk.size || (mirrors[0] && mirrors[0].size) || "";
+                const qLbl = bk.titleOverride || lk.quality || lk.label || "Download";
+                return {
+                  quality: qLbl,
+                  label: lk.label || qLbl,
+                  extra: lk.extra || "",
+                  size: bestSz,
+                  url: lk.url,
+                  mirrors: mirrors
+                };
               }
-            } else {
               removed_dead++;
             }
-            if (mergedMirrors.length >= 3) break;
-          }
-
-          if (!mergedMirrors.length) return null;
-          const bestSz = winnerLk.size || (mergedMirrors[0] && mergedMirrors[0].size) || "";
-          const qLbl = bk.titleOverride || winnerLk.quality || winnerLk.label || "Download";
-          return {
-            quality: qLbl,
-            label: winnerLk.label || qLbl,
-            extra: winnerLk.extra || "",
-            size: bestSz,
-            url: winnerLk.url,
-            mirrors: mergedMirrors
-          };
+            return null;
+          });
         }));
 
         const top_links = resolvedList.filter(Boolean);
@@ -835,7 +735,7 @@
   }
 
   async function fetchLivePage(pg, isBg) {
-    const ck = "holo_p_v9_" + pg;
+    const ck = "holo_p_v91_" + pg;
     const cached = cGet(ck, 600000);
     if (cached && cached.length >= 10) return cached;
     if (inflight[ck]) return inflight[ck];
@@ -859,13 +759,13 @@
 
   function bgPreload(pg, items) {
     if (pg < 12) {
-      setTimeout(function() { fetchLivePage(pg + 1, true).catch(function(){}); }, 400);
+      setTimeout(function() { fetchLivePage(pg + 1, true).catch(function(){}); }, 900);
     }
     if (Array.isArray(items) && items.length) {
-      items.slice(0, 4).forEach(function(it, idx) {
+      items.slice(0, 3).forEach(function(it, idx) {
         if (it.img) { try { var im = new Image(); im.src = it.img; } catch (_) {} }
         if (it.url) {
-          setTimeout(function() { fetchMovieNative(it.url, true).catch(function(){}); }, 600 + idx * 300);
+          setTimeout(function() { fetchMovieNative(it.url, true).catch(function(){}); }, 1200 + idx * 500);
         }
       });
     }
@@ -896,7 +796,7 @@
       if (u.pathname === "/api/search") {
         const q = (u.searchParams.get("q") || "").trim();
         if (q.length < 2) return mkJson({ q: q, items: [] });
-        const ck = "holo_s_v9_" + q.toLowerCase();
+        const ck = "holo_s_v91_" + q.toLowerCase();
         const cached = cGet(ck, 600000);
         if (cached && cached.length) return mkJson({ q: q, items: cached });
         const su = SRCH + "?q=" + encodeURIComponent(q) + "&query_by=post_title&sort_by=sort_by_date:desc&limit=24&highlight_fields=none&use_cache=true&page=1";
@@ -918,12 +818,7 @@
               seen.add(link);
               items.push({ title: title, badge: "", img: String(doc.post_thumbnail || doc.img || "").trim(), url: link });
             }
-            if (items.length) {
-              cSet(ck, items);
-              items.slice(0, 3).forEach(function(it, idx) {
-                setTimeout(function() { fetchMovieNative(it.url, true).catch(function(){}); }, 400 + idx * 250);
-              });
-            }
+            if (items.length) cSet(ck, items);
             return mkJson({ q: q, items: items });
           } catch (_) {}
         }
@@ -932,7 +827,7 @@
 
       if (u.pathname === "/api/latest") {
         const pg = Math.max(1, parseInt(u.searchParams.get("page") || "1", 10) || 1);
-        const ck = "holo_p_v9_" + pg;
+        const ck = "holo_p_v91_" + pg;
         const cached = cGet(ck, 600000);
         if (cached && cached.length >= 10) {
           bgPreload(pg, cached);
@@ -966,77 +861,26 @@
       if (u.pathname === "/api/resolve") {
         const ru = (u.searchParams.get("url") || "").trim();
         if (!ru.startsWith("http")) return mkJson({ mirrors: [] });
-        const ck = "holo_r_v9_" + ru.slice(-80);
+        const ck = "holo_r_v91_" + ru.slice(-80);
         const cached = cGet(ck, 1200000);
         if (cached && cached.length) return mkJson({ mirrors: cached });
-        const mirrors = await withCap(resolveNativeVerified(ru, 0), 9500, []);
+        const mirrors = await resolveNativeVerified(ru, 0);
         if (mirrors.length) cSet(ck, mirrors);
         return mkJson({ mirrors: mirrors });
       }
 
-      // Phone-side Online Watch (/api/hp_resolve) -> 127.0.0.1 Localhost HLS Proxy (0% CF bandwidth!)
-      if (u.pathname === "/api/hp_resolve") {
-        const title = u.searchParams.get("title") || "";
-        const raw = u.searchParams.get("raw") || "";
-        const imdb = u.searchParams.get("imdb") || "";
-        const s = u.searchParams.get("s") || "";
-        const e = u.searchParams.get("e") || "";
-        const ck = "holo_hp_v9_" + (imdb || title).toLowerCase().slice(0, 60) + "_" + s + "_" + e;
-        const cached = cGet(ck, 900000);
-        if (cached && cached.found && cached.m3u8_proxy) return mkJson(cached);
-
-        const nativeRes = await withCap(resolveOnlineWatchNative(title, raw, imdb, s, e), 8000, null);
-        if (nativeRes && nativeRes.found && nativeRes.m3u8_proxy) {
-          cSet(ck, nativeRes);
-          return mkJson(nativeRes);
-        }
-        // Fallback to Worker (capped at 10s so spinner never hangs forever)
+      // Keep Online Watch non-blocking while we focus on Download first (Step 2 will connect dedicated Stream backend)
+      if (u.pathname === "/api/fn_check") {
         const ctrl = new AbortController();
-        const tid = setTimeout(function() { ctrl.abort(); }, 10000);
+        const tid = setTimeout(function() { ctrl.abort(); }, 3500);
         try {
           const res = await origFetch(input, Object.assign({}, init || {}, { signal: ctrl.signal }));
           clearTimeout(tid);
-          if (res.ok) {
-            const j = await res.clone().json().catch(function(){ return null; });
-            if (j && j.found && j.m3u8_proxy) cSet(ck, j);
-          }
           return res;
         } catch (_) {
           clearTimeout(tid);
-          return mkJson({ found: false, ok: false });
+          return mkJson({ found: false, links: {} });
         }
-      }
-
-      // Fast /api/fn_check: check Worker first (2.5s), then phone-side hdplay4u check!
-      if (u.pathname === "/api/fn_check") {
-        const title = u.searchParams.get("title") || u.searchParams.get("q") || "";
-        const raw = u.searchParams.get("raw") || "";
-        const ck = "holo_fn_v9_" + title.toLowerCase().slice(0, 60);
-        const cached = cGet(ck, 900000);
-        if (cached) return mkJson(cached);
-
-        const ctrl = new AbortController();
-        const tid = setTimeout(function() { ctrl.abort(); }, 2500);
-        try {
-          const res = await origFetch(input, Object.assign({}, init || {}, { signal: ctrl.signal }));
-          clearTimeout(tid);
-          if (res.ok) {
-            const j = await res.clone().json().catch(function(){ return null; });
-            if (j && j.found) {
-              cSet(ck, j);
-              return res;
-            }
-          }
-        } catch (_) {
-          clearTimeout(tid);
-        }
-        const nativeWatch = await withCap(resolveOnlineWatchNative(title, raw, "", "", ""), 6500, null);
-        if (nativeWatch && nativeWatch.found) {
-          const okObj = { found: true, ok: true, available: true, links: { hdplay: nativeWatch.m3u8_proxy } };
-          cSet(ck, okObj);
-          return mkJson(okObj);
-        }
-        return mkJson({ found: false, links: {} });
       }
     } catch (_) {}
     return origFetch(input, init);
