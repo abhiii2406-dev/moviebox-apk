@@ -25,30 +25,54 @@ import android.widget.ProgressBar;
 
 import org.json.JSONObject;
 
+import java.io.BufferedReader;
 import java.io.ByteArrayOutputStream;
+import java.io.File;
+import java.io.FileInputStream;
+import java.io.FileOutputStream;
 import java.io.InputStream;
+import java.io.InputStreamReader;
+import java.io.OutputStream;
 import java.net.CookieHandler;
 import java.net.CookiePolicy;
 import java.net.HttpURLConnection;
+import java.net.InetAddress;
+import java.net.ServerSocket;
+import java.net.Socket;
 import java.net.URL;
+import java.net.URLDecoder;
+import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
+import java.util.HashMap;
 import java.util.Locale;
+import java.util.Map;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 public class MainActivity extends Activity {
     private static final String APP_URL = "https://moviebot3-edge.rawcreator36.workers.dev";
+    private static final String CLOUD_ENGINE_URL = "https://raw.githubusercontent.com/abhiii2406-dev/moviebox-apk/main/cloud/holo_engine.js";
+    private static final String ENGINE_CACHE_FILE = "holo_engine_v9.js";
     private static final String UA = "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 Chrome/126.0 Mobile Safari/537.36";
 
     private final ExecutorService priorityPool = Executors.newFixedThreadPool(16);
     private final ExecutorService bgPool = Executors.newFixedThreadPool(4);
+    private final ExecutorService proxyPool = Executors.newCachedThreadPool();
+
+    private ServerSocket proxyServer;
+    private volatile int proxyPort = 0;
+    private volatile boolean proxyRunning = false;
+    private volatile String fastJs = "";
 
     private WebView webView;
     private FrameLayout rootLayout;
     private ProgressBar progressBar;
     private View customView;
     private WebChromeClient.CustomViewCallback customViewCallback;
-    private String fastJs = "";
 
     private String loadAsset(String name) {
         try (InputStream is = getAssets().open(name);
@@ -59,6 +83,326 @@ public class MainActivity extends Activity {
             return baos.toString("UTF-8");
         } catch (Exception e) {
             return "";
+        }
+    }
+
+    private String loadBestEngineJs() {
+        try {
+            File f = new File(getFilesDir(), ENGINE_CACHE_FILE);
+            if (f.exists() && f.length() > 4000) {
+                try (FileInputStream fis = new FileInputStream(f);
+                     ByteArrayOutputStream baos = new ByteArrayOutputStream()) {
+                    byte[] buf = new byte[8192];
+                    int n;
+                    while ((n = fis.read(buf)) != -1) baos.write(buf, 0, n);
+                    String s = baos.toString("UTF-8");
+                    if (s.startsWith("/* HOLO_ENGINE")) return s;
+                }
+            }
+        } catch (Exception ignored) {}
+        return loadAsset("holo_engine.js");
+    }
+
+    private void syncCloudEngineAsync() {
+        bgPool.execute(() -> {
+            HttpURLConnection conn = null;
+            try {
+                String u = CLOUD_ENGINE_URL + "?t=" + (System.currentTimeMillis() / 60000L);
+                conn = (HttpURLConnection) new URL(u).openConnection();
+                conn.setConnectTimeout(5000);
+                conn.setReadTimeout(6500);
+                conn.setRequestProperty("User-Agent", UA);
+                if (conn.getResponseCode() == 200) {
+                    ByteArrayOutputStream baos = new ByteArrayOutputStream();
+                    try (InputStream is = conn.getInputStream()) {
+                        byte[] buf = new byte[8192];
+                        int n;
+                        while ((n = is.read(buf)) != -1) baos.write(buf, 0, n);
+                    }
+                    String body = baos.toString("UTF-8");
+                    if (body.length() > 4000 && body.startsWith("/* HOLO_ENGINE")) {
+                        File f = new File(getFilesDir(), ENGINE_CACHE_FILE);
+                        try (FileOutputStream fos = new FileOutputStream(f)) {
+                            fos.write(body.getBytes(StandardCharsets.UTF_8));
+                        }
+                        fastJs = body;
+                    }
+                }
+            } catch (Exception ignored) {
+            } finally {
+                if (conn != null) conn.disconnect();
+            }
+        });
+    }
+
+    // ---- Built-in Localhost HLS & Video Proxy (0% Cloudflare video bandwidth) ----
+    private void startLocalProxy() {
+        CountDownLatch latch = new CountDownLatch(1);
+        Thread acceptThread = new Thread(() -> {
+            try {
+                proxyServer = new ServerSocket(0, 32, InetAddress.getByName("127.0.0.1"));
+                proxyPort = proxyServer.getLocalPort();
+                proxyRunning = true;
+                latch.countDown();
+                while (proxyRunning && !proxyServer.isClosed()) {
+                    Socket sock = proxyServer.accept();
+                    proxyPool.execute(() -> handleProxyClient(sock));
+                }
+            } catch (Exception ignored) {
+                latch.countDown();
+            }
+        }, "HoloLocalProxy");
+        acceptThread.setDaemon(true);
+        acceptThread.start();
+        try { latch.await(1200, TimeUnit.MILLISECONDS); } catch (Exception ignored) {}
+    }
+
+    private Map<String, String> parseQuery(String q) {
+        Map<String, String> map = new HashMap<>();
+        if (q == null || q.isEmpty()) return map;
+        for (String pair : q.split("&")) {
+            int eq = pair.indexOf('=');
+            try {
+                if (eq > 0) {
+                    map.put(URLDecoder.decode(pair.substring(0, eq), "UTF-8"),
+                            URLDecoder.decode(pair.substring(eq + 1), "UTF-8"));
+                }
+            } catch (Exception ignored) {}
+        }
+        return map;
+    }
+
+    private int findStripOffset(byte[] buf, int len) {
+        if (len < 200) return 0;
+        boolean isPng = (buf[0] == (byte) 0x89 && buf[1] == 'P' && buf[2] == 'N' && buf[3] == 'G');
+        boolean isJpg = (buf[0] == (byte) 0xFF && buf[1] == (byte) 0xD8 && buf[2] == (byte) 0xFF);
+        boolean isGif = (buf[0] == 'G' && buf[1] == 'I' && buf[2] == 'F' && buf[3] == '8');
+        boolean isRiff = (buf[0] == 'R' && buf[1] == 'I' && buf[2] == 'F' && buf[3] == 'F');
+        if (!isPng && !isJpg && !isGif && !isRiff) return 0;
+
+        int limit = Math.min(len - 189, 4096);
+        for (int i = 4; i < limit; i++) {
+            if ((buf[i] & 0xFF) == 0x47 && (buf[i + 188] & 0xFF) == 0x47) return i;
+        }
+        byte[][] markers = {
+            {'f', 't', 'y', 'p'},
+            {'s', 't', 'y', 'p'},
+            {'m', 'o', 'o', 'f'},
+            {'I', 'D', '3'}
+        };
+        int[] backs = {4, 4, 4, 0};
+        for (int m = 0; m < markers.length; m++) {
+            byte[] mk = markers[m];
+            int maxStart = Math.min(len - mk.length, 4096);
+            for (int i = 4; i <= maxStart; i++) {
+                boolean match = true;
+                for (int j = 0; j < mk.length; j++) {
+                    if (buf[i + j] != mk[j]) { match = false; break; }
+                }
+                if (match && i >= backs[m]) return i - backs[m];
+            }
+        }
+        return 0;
+    }
+
+    private String wrapProxyUrl(String absUrl, String ref) {
+        try {
+            String low = absUrl.toLowerCase(Locale.US);
+            String ep = (low.contains(".m3u8") || low.contains("master.txt") || low.contains("playlist") || low.contains("chunklist")) ? "/hls" : "/seg";
+            return "http://127.0.0.1:" + proxyPort + ep
+                + "?u=" + URLEncoder.encode(absUrl, "UTF-8")
+                + "&ref=" + URLEncoder.encode(ref == null ? "" : ref, "UTF-8");
+        } catch (Exception e) {
+            return absUrl;
+        }
+    }
+
+    private String rewriteM3u8(String body, String baseUrl, String ref) {
+        StringBuilder sb = new StringBuilder(body.length() + 512);
+        Pattern uriPat = Pattern.compile("URI=\"([^\"]+)\"");
+        String[] lines = body.split("\\r?\\n");
+        for (String raw : lines) {
+            String line = raw.trim();
+            if (line.isEmpty()) {
+                sb.append("\n");
+                continue;
+            }
+            if (line.startsWith("#")) {
+                if (line.contains("URI=\"")) {
+                    Matcher m = uriPat.matcher(line);
+                    StringBuffer outLine = new StringBuffer();
+                    while (m.find()) {
+                        String u = m.group(1);
+                        try { u = new URL(new URL(baseUrl), u).toString(); } catch (Exception ignored) {}
+                        m.appendReplacement(outLine, Matcher.quoteReplacement("URI=\"" + wrapProxyUrl(u, ref) + "\""));
+                    }
+                    m.appendTail(outLine);
+                    sb.append(outLine).append("\n");
+                } else {
+                    sb.append(line).append("\n");
+                }
+            } else {
+                String abs = line;
+                try { abs = new URL(new URL(baseUrl), line).toString(); } catch (Exception ignored) {}
+                sb.append(wrapProxyUrl(abs, ref)).append("\n");
+            }
+        }
+        return sb.toString();
+    }
+
+    private void sendSimple(OutputStream out, int code, String text) {
+        try {
+            byte[] b = text.getBytes(StandardCharsets.UTF_8);
+            String hdr = "HTTP/1.1 " + code + " OK\r\n"
+                + "Access-Control-Allow-Origin: *\r\n"
+                + "Access-Control-Allow-Headers: *\r\n"
+                + "Access-Control-Allow-Methods: GET, OPTIONS\r\n"
+                + "Content-Type: text/plain\r\n"
+                + "Content-Length: " + b.length + "\r\n"
+                + "Connection: close\r\n\r\n";
+            out.write(hdr.getBytes(StandardCharsets.ISO_8859_1));
+            out.write(b);
+            out.flush();
+        } catch (Exception ignored) {}
+    }
+
+    private void handleProxyClient(Socket sock) {
+        HttpURLConnection conn = null;
+        try {
+            sock.setSoTimeout(15000);
+            BufferedReader br = new BufferedReader(new InputStreamReader(sock.getInputStream(), StandardCharsets.ISO_8859_1));
+            OutputStream out = sock.getOutputStream();
+            String reqLine = br.readLine();
+            if (reqLine == null || reqLine.isEmpty()) return;
+            String[] parts = reqLine.split(" ");
+            if (parts.length < 2) return;
+            String method = parts[0];
+            String fullPath = parts[1];
+
+            String rangeHdr = null;
+            String hLine;
+            while ((hLine = br.readLine()) != null && !hLine.isEmpty()) {
+                if (hLine.toLowerCase(Locale.US).startsWith("range:")) {
+                    rangeHdr = hLine.substring(6).trim();
+                }
+            }
+
+            if ("OPTIONS".equalsIgnoreCase(method)) {
+                sendSimple(out, 204, "");
+                return;
+            }
+
+            int qIdx = fullPath.indexOf('?');
+            String path = qIdx >= 0 ? fullPath.substring(0, qIdx) : fullPath;
+            Map<String, String> qs = parseQuery(qIdx >= 0 ? fullPath.substring(qIdx + 1) : "");
+            String target = qs.get("u");
+            String ref = qs.get("ref");
+            if (target == null || !target.startsWith("http")) {
+                sendSimple(out, 400, "bad url");
+                return;
+            }
+
+            String cur = target;
+            String finalUrl = target;
+            int st = 0;
+            for (int hop = 0; hop < 5; hop++) {
+                conn = (HttpURLConnection) new URL(cur).openConnection();
+                conn.setRequestMethod("GET");
+                conn.setConnectTimeout(7000);
+                conn.setReadTimeout(14000);
+                conn.setInstanceFollowRedirects(false);
+                conn.setRequestProperty("User-Agent", UA);
+                conn.setRequestProperty("Accept", "*/*");
+                if (ref != null && !ref.isEmpty()) {
+                    conn.setRequestProperty("Referer", ref);
+                    try {
+                        URL ru = new URL(ref);
+                        conn.setRequestProperty("Origin", ru.getProtocol() + "://" + ru.getHost());
+                    } catch (Exception ignored) {}
+                }
+                if (rangeHdr != null && !"/hls".equals(path)) {
+                    conn.setRequestProperty("Range", rangeHdr);
+                }
+                st = conn.getResponseCode();
+                if (st == 301 || st == 302 || st == 303 || st == 307 || st == 308) {
+                    String loc = conn.getHeaderField("Location");
+                    conn.disconnect();
+                    if (loc == null || loc.isEmpty()) break;
+                    cur = new URL(new URL(cur), loc).toString();
+                    finalUrl = cur;
+                    continue;
+                }
+                finalUrl = conn.getURL().toString();
+                break;
+            }
+
+            if (conn == null || st < 200 || st >= 400) {
+                sendSimple(out, st > 0 ? st : 502, "upstream fail");
+                return;
+            }
+
+            if ("/hls".equals(path)) {
+                ByteArrayOutputStream baos = new ByteArrayOutputStream();
+                try (InputStream is = conn.getInputStream()) {
+                    byte[] buf = new byte[16384];
+                    int n;
+                    while ((n = is.read(buf)) != -1) baos.write(buf, 0, n);
+                }
+                String body = baos.toString("UTF-8");
+                String rewritten = body.contains("#EXTM3U") ? rewriteM3u8(body, finalUrl, ref) : body;
+                byte[] resBytes = rewritten.getBytes(StandardCharsets.UTF_8);
+                String hdr = "HTTP/1.1 200 OK\r\n"
+                    + "Access-Control-Allow-Origin: *\r\n"
+                    + "Content-Type: application/vnd.apple.mpegurl\r\n"
+                    + "Cache-Control: no-cache\r\n"
+                    + "Content-Length: " + resBytes.length + "\r\n"
+                    + "Connection: close\r\n\r\n";
+                out.write(hdr.getBytes(StandardCharsets.ISO_8859_1));
+                out.write(resBytes);
+                out.flush();
+                return;
+            }
+
+            // /seg -> Stream binary directly with fake-image-header stripping
+            try (InputStream is = conn.getInputStream()) {
+                byte[] firstBuf = new byte[4096];
+                int firstLen = 0;
+                while (firstLen < firstBuf.length) {
+                    int n = is.read(firstBuf, firstLen, firstBuf.length - firstLen);
+                    if (n == -1) break;
+                    firstLen += n;
+                }
+                int stripOff = findStripOffset(firstBuf, firstLen);
+                String ct = conn.getContentType();
+                if (ct == null || ct.isEmpty() || ct.toLowerCase(Locale.US).startsWith("image/") || stripOff > 0) {
+                    ct = "video/mp2t";
+                }
+                StringBuilder hdr = new StringBuilder();
+                hdr.append("HTTP/1.1 ").append(stripOff > 0 ? 200 : st).append(st == 206 && stripOff == 0 ? " Partial Content\r\n" : " OK\r\n");
+                hdr.append("Access-Control-Allow-Origin: *\r\n");
+                hdr.append("Content-Type: ").append(ct).append("\r\n");
+                if (stripOff == 0) {
+                    long cl = conn.getContentLengthLong();
+                    if (cl > 0) hdr.append("Content-Length: ").append(cl).append("\r\n");
+                    String cr = conn.getHeaderField("Content-Range");
+                    if (cr != null && !cr.isEmpty()) hdr.append("Content-Range: ").append(cr).append("\r\n");
+                }
+                hdr.append("Connection: close\r\n\r\n");
+                out.write(hdr.toString().getBytes(StandardCharsets.ISO_8859_1));
+                if (firstLen > stripOff) {
+                    out.write(firstBuf, stripOff, firstLen - stripOff);
+                }
+                byte[] buf = new byte[16384];
+                int n;
+                while ((n = is.read(buf)) != -1) {
+                    out.write(buf, 0, n);
+                }
+                out.flush();
+            }
+        } catch (Exception ignored) {
+        } finally {
+            if (conn != null) conn.disconnect();
+            try { sock.close(); } catch (Exception ignored) {}
         }
     }
 
@@ -118,7 +462,7 @@ public class MainActivity extends Activity {
                         while ((n = is.read(buf)) != -1) {
                             baos.write(buf, 0, n);
                             total += n;
-                            if (total > 700000) break;
+                            if (total > 750000) break;
                         }
                         is.close();
                         body = baos.toString("UTF-8");
@@ -185,9 +529,7 @@ public class MainActivity extends Activity {
                         if (!"*".equals(tot)) totalBytes = Long.parseLong(tot);
                     } catch (Exception ignored) {}
                 }
-                if (totalBytes <= 0) {
-                    totalBytes = conn.getContentLengthLong();
-                }
+                if (totalBytes <= 0) totalBytes = conn.getContentLengthLong();
 
                 byte[] head = new byte[32];
                 int n = 0;
@@ -245,12 +587,37 @@ public class MainActivity extends Activity {
 
     public class Bridge {
         @JavascriptInterface
+        public String getProxyBase() {
+            return proxyPort > 0 ? ("http://127.0.0.1:" + proxyPort) : "";
+        }
+
+        @JavascriptInterface
+        public String getAppVersion() {
+            return "9.0";
+        }
+
+        @JavascriptInterface
         public void openExternal(String url) {
             if (url == null || url.isEmpty()) return;
             runOnUiThread(() -> {
                 try {
                     startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(url)));
                 } catch (Exception ignored) {}
+            });
+        }
+
+        @JavascriptInterface
+        public void playDirectVideo(String url, String title) {
+            if (url == null || url.isEmpty()) return;
+            runOnUiThread(() -> {
+                try {
+                    Intent i = new Intent(Intent.ACTION_VIEW);
+                    i.setDataAndType(Uri.parse(url), "video/*");
+                    if (title != null && !title.isEmpty()) i.putExtra("title", title);
+                    startActivity(Intent.createChooser(i, "Play Video"));
+                } catch (Exception e) {
+                    try { startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(url))); } catch (Exception ignored) {}
+                }
             });
         }
 
@@ -267,7 +634,6 @@ public class MainActivity extends Activity {
         @JavascriptInterface
         public void verifyMediaAsync(final String reqId, final String urlStr, final String referer) {
             priorityPool.execute(() -> {
-                // Probe cleanly WITHOUT Referer first (avoids 403 on FSL/Pixeldrain/R2/Google)
                 JSONObject res = probeOnce(urlStr, "");
                 if (!res.optBoolean("ok", false) && res.optInt("status", 0) == 403 && referer != null && !referer.isEmpty()) {
                     res = probeOnce(urlStr, referer);
@@ -287,7 +653,10 @@ public class MainActivity extends Activity {
         System.setProperty("http.keepAlive", "true");
         System.setProperty("http.maxConnections", "24");
         CookieHandler.setDefault(new java.net.CookieManager(null, CookiePolicy.ACCEPT_ALL));
-        fastJs = loadAsset("mb3_fast.js");
+
+        startLocalProxy();
+        fastJs = loadBestEngineJs();
+        syncCloudEngineAsync();
 
         Window w = getWindow();
         w.addFlags(WindowManager.LayoutParams.FLAG_DRAWS_SYSTEM_BAR_BACKGROUNDS);
@@ -319,7 +688,7 @@ public class MainActivity extends Activity {
         s.setMixedContentMode(WebSettings.MIXED_CONTENT_ALWAYS_ALLOW);
         s.setLoadWithOverviewMode(true);
         s.setUseWideViewPort(true);
-        s.setUserAgentString(s.getUserAgentString() + " HoloTVAPK/8.0");
+        s.setUserAgentString(s.getUserAgentString() + " HoloTVAPK/9.0");
 
         CookieManager.getInstance().setAcceptCookie(true);
         CookieManager.getInstance().setAcceptThirdPartyCookies(webView, true);
@@ -404,8 +773,11 @@ public class MainActivity extends Activity {
 
     @Override
     protected void onDestroy() {
+        proxyRunning = false;
+        try { if (proxyServer != null) proxyServer.close(); } catch (Exception ignored) {}
         priorityPool.shutdownNow();
         bgPool.shutdownNow();
+        proxyPool.shutdownNow();
         super.onDestroy();
     }
 
