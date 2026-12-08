@@ -1,6 +1,13 @@
 (function(){
-  if (window.__HOLO_TV_V7__) return;
-  window.__HOLO_TV_V7__ = true;
+  if (window.__HOLO_TV_V8__) return;
+  window.__HOLO_TV_V8__ = true;
+
+  // Clear stale v5/v6/v7 caches once
+  try {
+    Object.keys(localStorage).forEach(function(k) {
+      if (/^(?:mb3_|holo_(?:m|vt|p|s|r|ow|fn|hp)_v[1-7]_)/.test(k)) localStorage.removeItem(k);
+    });
+  } catch (_) {}
 
   if (!window.Telegram) window.Telegram = {};
   if (!window.Telegram.WebApp) {
@@ -24,9 +31,6 @@
   const vPending = {};
   const inflight = {};
   let seq = 0;
-  let activeMovieUrl = "";
-  let activeMovieTitle = "HOLO TV";
-  let lastVerifiedStreams = [];
 
   function rebrandUI() {
     try {
@@ -77,7 +81,7 @@
           delete pending[id];
           resolve({ ok: false, status: 408, finalUrl: url, text: "" });
         }
-      }, ms || 6000);
+      }, ms || 7000);
       pending[id] = function(res) {
         clearTimeout(timer);
         resolve(res);
@@ -101,7 +105,7 @@
           delete vPending[id];
           resolve({ ok: false, finalUrl: url, sizeStr: "", mime: "" });
         }
-      }, ms || 4800);
+      }, ms || 6000);
       vPending[id] = function(res) {
         clearTimeout(timer);
         resolve(res || { ok: false });
@@ -206,112 +210,6 @@
     return "";
   }
 
-  // ---- HOLO TV Instant In-App Direct Stream Player ----
-  function openHoloPlayer(streamUrl, label) {
-    try {
-      let ov = document.getElementById("holoDirectModal");
-      if (ov) ov.remove();
-      ov = document.createElement("div");
-      ov.id = "holoDirectModal";
-      ov.style.cssText = "position:fixed;inset:0;z-index:999999;background:#08090F;display:flex;flex-direction:column;";
-      const safeTitle = (activeMovieTitle || "HOLO TV") + (label ? (" • " + label) : "");
-      ov.innerHTML =
-        '<div style="display:flex;align-items:center;justify-content:space-between;padding:12px 14px;background:#121521;border-bottom:1px solid #222638;">' +
-          '<div style="color:#fff;font-weight:700;font-size:14px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:78%;">' + safeTitle.replace(/</g, "&lt;") + '</div>' +
-          '<button id="holoClosePl" style="background:#FF0000;color:#fff;border:none;border-radius:8px;padding:6px 12px;font-weight:700;font-size:13px;">Close</button>' +
-        '</div>' +
-        '<div style="flex:1;display:flex;align-items:center;justify-content:center;background:#000;position:relative;">' +
-          '<video id="holoVid" controls autoplay playsinline style="width:100%;max-height:100%;background:#000;"></video>' +
-        '</div>' +
-        '<div style="padding:12px 14px;background:#121521;display:flex;flex-direction:column;gap:8px;border-top:1px solid #222638;">' +
-          '<div style="color:#9aa3b2;font-size:11px;text-align:center;">MKV / Hindi Dual-Audio ke liye neeche MX/VLC Player best chalta hai:</div>' +
-          '<div style="display:flex;gap:8px;">' +
-            '<button id="holoExtPlay" style="flex:1;background:#FF0000;color:#fff;border:none;border-radius:10px;padding:11px;font-weight:700;font-size:13px;">▶ Play in MX / VLC Player</button>' +
-            '<button id="holoExtDl" style="flex:1;background:#16A34A;color:#fff;border:none;border-radius:10px;padding:11px;font-weight:700;font-size:13px;">⬇ Direct Download</button>' +
-          '</div>' +
-        '</div>';
-      document.body.appendChild(ov);
-      const vid = document.getElementById("holoVid");
-      vid.src = streamUrl;
-      vid.play().catch(function(){});
-      document.getElementById("holoClosePl").onclick = function() {
-        try { vid.pause(); vid.src = ""; } catch (_) {}
-        ov.remove();
-      };
-      document.getElementById("holoExtPlay").onclick = function() {
-        try { vid.pause(); } catch (_) {}
-        if (window.AndroidBridge && window.AndroidBridge.playDirectVideo) {
-          window.AndroidBridge.playDirectVideo(streamUrl, safeTitle);
-        } else if (window.AndroidBridge) {
-          window.AndroidBridge.openExternal(streamUrl);
-        }
-      };
-      document.getElementById("holoExtDl").onclick = function() {
-        if (window.AndroidBridge) window.AndroidBridge.openExternal(streamUrl);
-      };
-    } catch (_) {}
-  }
-
-  function upgradeWatchBanner(topLinks) {
-    try {
-      if (!Array.isArray(topLinks) || !topLinks.length) return;
-      const playable = [];
-      topLinks.forEach(function(lk) {
-        if (lk && Array.isArray(lk.mirrors) && lk.mirrors.length && lk.mirrors[0].url) {
-          playable.push({
-            q: lk.quality || "HD",
-            size: lk.size || "",
-            url: lk.mirrors[0].url
-          });
-        }
-      });
-      if (!playable.length) return;
-      lastVerifiedStreams = playable;
-
-      // Find spinning "Online HD Stream check ho raha hai..." or "Online Watch Abhi Available Nahi Hai" box
-      const nodes = Array.from(document.querySelectorAll("div, button, section"));
-      let target = null;
-      for (const el of nodes) {
-        if (el.id === "holoStreamCard" || el.closest("#holoStreamCard")) continue;
-        const txt = (el.textContent || "").trim();
-        if (txt.length > 260) continue;
-        if (/Online HD Stream check ho raha hai|Online Watch Abhi Available Nahi Hai/i.test(txt)) {
-          // Prefer the outermost card container that holds this message
-          if (!target || target.contains(el)) target = el;
-        }
-      }
-      if (!target) return;
-      // Walk up 1 level if target is just inner text span/div inside the card
-      if (target.parentElement && (target.parentElement.textContent || "").trim().length <= 240 &&
-          /DIRECT DOWNLOAD ONLY|Online HD Stream/i.test(target.parentElement.textContent || "")) {
-        target = target.parentElement;
-      }
-
-      const card = document.createElement("div");
-      card.id = "holoStreamCard";
-      card.style.cssText = "margin:10px 0;padding:12px;border-radius:12px;background:linear-gradient(135deg,#1d1118,#141826);border:1px solid rgba(255,0,0,0.45);";
-      const btnsHtml = playable.slice(0, 3).map(function(p, idx) {
-        const lbl = "▶ Watch " + p.q + (p.size ? (" (" + p.size + ")") : "");
-        return '<button data-idx="' + idx + '" style="flex:1;min-width:95px;background:#FF0000;color:#fff;border:none;border-radius:9px;padding:10px 8px;font-weight:700;font-size:12px;cursor:pointer;">' + lbl + '</button>';
-      }).join("");
-      card.innerHTML =
-        '<div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:8px;">' +
-          '<span style="color:#fff;font-weight:700;font-size:13px;">🎬 HOLO TV Instant Online Watch</span>' +
-          '<span style="background:#16A34A;color:#fff;font-size:10px;font-weight:700;padding:2px 7px;border-radius:99px;">VERIFIED</span>' +
-        '</div>' +
-        '<div style="display:flex;flex-wrap:wrap;gap:7px;">' + btnsHtml + '</div>';
-
-      card.querySelectorAll("button[data-idx]").forEach(function(b) {
-        b.onclick = function() {
-          const item = playable[parseInt(b.getAttribute("data-idx"), 10)];
-          if (item) openHoloPlayer(item.url, item.q);
-        };
-      });
-
-      target.replaceWith(card);
-    } catch (_) {}
-  }
-
   function parseCards(html) {
     const doc = new DOMParser().parseFromString(html, "text/html");
     let nodes = doc.querySelectorAll("li.thumb");
@@ -338,15 +236,17 @@
     return out;
   }
 
+  // Deep heading scanner (up to 12 previous siblings) so 480p/720p/1080p/4K never get missed
   function getPrevContext(a) {
     try {
       let cur = a.closest ? (a.closest("p, div, li, h1, h2, h3, h4, h5, h6") || a.parentElement) : a.parentElement;
-      for (let i = 0; i < 3 && cur; i++) {
+      for (let up = 0; up < 3 && cur; up++) {
         let prev = cur.previousElementSibling;
-        for (let j = 0; j < 3 && prev; j++) {
+        for (let step = 0; step < 12 && prev; step++) {
           const t = cleanT(prev.textContent || "");
-          if (t && t.length <= 160 && /(480p|720p|1080p|2160p|4k|episode|ep\s*\d|season|pack|hevc|x264|gb|mb)/i.test(t)) {
-            return t;
+          if (t && t.length <= 180) {
+            if (/\b(?:480p|720p|1080p|2160p|4k)\b/i.test(t)) return t;
+            if (step < 3 && /\b(?:episode|ep\s*\d|season|pack|zip|hevc|x264)\b/i.test(t)) return t;
           }
           prev = prev.previousElementSibling;
         }
@@ -359,7 +259,7 @@
   function extractLinkMeta(aText, parentT, prevT) {
     const combo = [aText, parentT, prevT].filter(Boolean).join(" | ");
     let quality = "";
-    const epM = combo.match(/\b(?:episode|ep)\s*[-:#]?\s*(\d{1,3})\b/i);
+    const epM = (aText + " " + parentT).match(/\b(?:episode|ep)\s*[-:#]?\s*(\d{1,3})\b/i);
     if (/\b(?:2160p|4k)\b/i.test(combo)) quality = "4K";
     else if (/\b1080p\b/i.test(combo)) quality = "1080p";
     else if (/\b720p\b/i.test(combo)) quality = "720p";
@@ -450,13 +350,13 @@
 
   async function fetchMovieNative(mvUrl, isBg) {
     const target = normPostUrl(mvUrl);
-    const ck = "holo_m_v7_" + target.slice(-80);
+    const ck = "holo_m_v8_" + target.slice(-80);
     const cached = cGet(ck, 1800000);
     if (cached && ((cached.links && cached.links.length) || cached.poster)) return cached;
     if (inflight[ck]) return inflight[ck];
     inflight[ck] = (async function() {
       try {
-        const nr = await nativeGet(target, BASE + "/", 6500, isBg);
+        const nr = await nativeGet(target, BASE + "/", 7000, isBg);
         if (nr.ok && nr.text) {
           const parsed = parseMoviePage(nr.text, target);
           if (parsed.links.length > 0 || parsed.poster) {
@@ -505,9 +405,8 @@
     }
     if (!uniq.length) return [];
 
-    // Probe all candidates in parallel with native 64-byte Range binary check
     const probed = await Promise.all(uniq.map(async function(c) {
-      const v = await verifyMedia(c.url, ref || c.url, 4200);
+      const v = await verifyMedia(c.url, ref || "", 5500);
       return { cand: c, v: v };
     }));
 
@@ -517,7 +416,7 @@
       const fu = item.v.finalUrl;
       if (seenFinal.has(fu)) continue;
       const sk = serverKind(fu, item.cand.tx);
-      if (seenKind.has(sk.key)) continue; // Avoid 3x duplicate "10Gbps Direct"
+      if (seenKind.has(sk.key)) continue;
       seenFinal.add(fu);
       seenKind.add(sk.key);
       const lbl = sk.label + (item.v.sizeStr ? (" • " + item.v.sizeStr) : "");
@@ -535,28 +434,25 @@
     let bestRef = cur;
 
     for (let hop = 0; hop < 6; hop++) {
-      if (Date.now() - t0 > 5500) break;
+      if (Date.now() - t0 > 9500) break;
 
-      // Already looks like a direct file host -> verify immediately!
-      if (/\.(mp4|mkv)(\?|$)/i.test(cur) || /googleusercontent\.com|pixeldrain\.(?:com|dev)\/(?:api\/file|u\/)|r2\.dev|fsl\.gigabytes|workers\.dev\/dl/i.test(cur)) {
+      if (/\.(mp4|mkv|zip)(\?|$)/i.test(cur) || /googleusercontent\.com|pixeldrain\.(?:com|dev)\/(?:api\/file|u\/)|r2\.dev|fsl\.gigabytes|workers\.dev\/dl/i.test(cur)) {
         return await verifyAndFilterCandidates([{ url: cur, tx: "Direct" }], bestRef);
       }
 
-      let nr = await nativeGet(cur, bestRef, 3800, false);
+      let nr = await nativeGet(cur, bestRef, 4800, false);
       if (!nr.ok || !nr.text) break;
       let html = nr.text;
       let fUrl = nr.finalUrl || cur;
       bestRef = fUrl;
 
-      // Cookie-reload gate
       if (/location\.reload|document\.cookie/i.test(html) && html.length < 15000 && !/hubcloud\.php|pixeldrain|googleusercontent/i.test(html)) {
-        const nr2 = await nativeGet(fUrl, fUrl, 3600, false);
+        const nr2 = await nativeGet(fUrl, fUrl, 4200, false);
         if (nr2.ok && nr2.text) { html = nr2.text; fUrl = nr2.finalUrl || fUrl; bestRef = fUrl; }
       }
 
       const rawCands = [];
 
-      // 1. GamerXYT / HubCloud final server page buttons
       if (/gamerxyt|hubcloud\.php/i.test(fUrl) || /fsl\s*server|pixelserver|10gbps|download\s*file/i.test(html)) {
         try {
           const pdoc = new DOMParser().parseFromString(html, "text/html");
@@ -572,8 +468,7 @@
         } catch (_) {}
       }
 
-      // 2. Direct binary URLs in HTML
-      const directRe = /https?:\/\/(?:video-downloads\.googleusercontent\.com|[^\s"'<>]+?\.r2\.dev\/[^\s"'<>]+|[^\s"'<>]*fsl[^\s"'<>]+|pixeldrain\.(?:com|dev)\/(?:api\/file|u)\/[A-Za-z0-9_-]+|[^\s"'<>]+?\.(?:mp4|mkv)(?:\?[^\s"'<>]*)?)[^\s"'<>]*/gi;
+      const directRe = /https?:\/\/(?:video-downloads\.googleusercontent\.com|[^\s"'<>]+?\.r2\.dev\/[^\s"'<>]+|[^\s"'<>]*fsl[^\s"'<>]+|pixeldrain\.(?:com|dev)\/(?:api\/file|u)\/[A-Za-z0-9_-]+|[^\s"'<>]+?\.(?:mp4|mkv|zip)(?:\?[^\s"'<>]*)?)[^\s"'<>]*/gi;
       (html.match(directRe) || []).forEach(function(u) {
         rawCands.push({ url: u, tx: "" });
       });
@@ -582,13 +477,12 @@
         const verified = await verifyAndFilterCandidates(rawCands, bestRef);
         if (verified.length > 0) return verified;
 
-        // If 10Gbps/hubcdn buttons were 1-hop HTML redirectors, unwrap 2 of them in parallel
-        if (Date.now() - t0 < 4800) {
+        if (Date.now() - t0 < 8500) {
           const unwrapped = [];
-          await Promise.all(rawCands.slice(0, 2).map(async function(c) {
-            const r2 = await nativeGet(c.url, bestRef, 2800, false);
+          await Promise.all(rawCands.slice(0, 3).map(async function(c) {
+            const r2 = await nativeGet(c.url, bestRef, 3500, false);
             if (!r2.ok || !r2.text) return;
-            const m2 = r2.text.match(/https?:\/\/(?:video-downloads\.googleusercontent\.com|[^\s"'<>]+?\.r2\.dev\/[^\s"'<>]+|[^\s"'<>]*fsl[^\s"'<>]+|pixeldrain\.(?:com|dev)\/api\/file\/[A-Za-z0-9_-]+|[^\s"'<>]+?\.(?:mp4|mkv)(?:\?[^\s"'<>]*)?)[^\s"'<>]*/gi) || [];
+            const m2 = r2.text.match(/https?:\/\/(?:video-downloads\.googleusercontent\.com|[^\s"'<>]+?\.r2\.dev\/[^\s"'<>]+|[^\s"'<>]*fsl[^\s"'<>]+|pixeldrain\.(?:com|dev)\/api\/file\/[A-Za-z0-9_-]+|[^\s"'<>]+?\.(?:mp4|mkv|zip)(?:\?[^\s"'<>]*)?)[^\s"'<>]*/gi) || [];
             m2.forEach(function(u) { unwrapped.push({ url: u, tx: c.tx }); });
             const vm = r2.text.match(/(?:var\s+(?:url|reurl|link)|location\.href)\s*=\s*['"](https?:\/\/[^'"]+)['"]/i);
             if (vm) unwrapped.push({ url: vm[1], tx: c.tx });
@@ -598,10 +492,9 @@
             if (v2.length > 0) return v2;
           }
         }
-        return []; // Do NOT return unverified junk links!
+        return [];
       }
 
-      // 3. GadgetsWeb / Taazabull JS token decoder
       const gNext = decodeGadgetsToken(html);
       if (gNext && gNext !== cur && gNext !== fUrl) {
         cur = gNext;
@@ -609,7 +502,6 @@
         continue;
       }
 
-      // 4. Next hop (HubCloud / GamerXYT / HBLinks / HubCDN / Meta Refresh)
       let nxt = "";
       const reList = [
         /https?:\/\/gamerxyt\.com\/hubcloud\.php[^\s"'<>]+/i,
@@ -639,7 +531,7 @@
       break;
     }
 
-    return []; // Strict: ZERO fake "Open Fast Server" links!
+    return [];
   }
 
   function withCap(promise, ms, fallbackVal) {
@@ -651,12 +543,9 @@
 
   async function verifyTopNative(mvUrl) {
     const target = normPostUrl(mvUrl);
-    const ck = "holo_vt_v7_" + target.slice(-80);
+    const ck = "holo_vt_v8_" + target.slice(-80);
     const cached = cGet(ck, 1800000);
-    if (cached && cached.top_links && cached.top_links.length) {
-      setTimeout(function() { upgradeWatchBanner(cached.top_links); }, 250);
-      return cached;
-    }
+    if (cached && cached.top_links && cached.top_links.length) return cached;
     if (inflight[ck]) return inflight[ck];
 
     inflight[ck] = (async function() {
@@ -665,7 +554,7 @@
         const all = (parsed && Array.isArray(parsed.links)) ? parsed.links : [];
         if (!all.length) return { top_links: [], backup_links: [], removed_dead: 0 };
 
-        // Group links by quality bucket (480p, 720p, 1080p, 4K), keeping top 2 hosts per bucket as fallback
+        // Pick top 3 candidate hosts for each quality bucket (480p, 720p, 1080p, 4K)
         const chosenIdx = new Set();
         const buckets = [];
         for (const qKey of ["480p", "720p", "1080p", "4K"]) {
@@ -677,13 +566,13 @@
           });
           matches.sort(function(a, b) { return a.sc - b.sc; });
           if (matches.length) {
-            const pick = matches.slice(0, 2);
+            const pick = matches.slice(0, 3);
             pick.forEach(function(p) { chosenIdx.add(p.idx); });
             buckets.push(pick.map(function(p) { return p.lk; }));
           }
         }
 
-        // Series / episodes fallback: fill up to 5 buckets
+        // Fill remaining slots (e.g. episode-only pages) up to 5 buckets
         if (buckets.length < 3) {
           for (let i = 0; i < all.length && buckets.length < 5; i++) {
             if (!chosenIdx.has(i)) {
@@ -696,10 +585,10 @@
         const backup_links = all.filter(function(_, idx) { return !chosenIdx.has(idx); });
         let removed_dead = 0;
 
-        // Resolve & binary-verify all buckets IN PARALLEL with 6.2s hard cap per bucket!
+        // Resolve & binary-verify all quality buckets in parallel (11s cap per bucket)
         const resolvedList = await Promise.all(buckets.map(async function(cands) {
           for (const lk of cands) {
-            const mirrors = await withCap(resolveNativeVerified(lk.url), 6200, []);
+            const mirrors = await withCap(resolveNativeVerified(lk.url), 10500, []);
             if (mirrors && mirrors.length > 0) {
               const bestSz = lk.size || (mirrors[0] && mirrors[0].size) || "";
               return {
@@ -718,11 +607,7 @@
 
         const top_links = resolvedList.filter(Boolean);
         const resObj = { top_links: top_links, backup_links: backup_links, removed_dead: removed_dead };
-        if (top_links.length) {
-          cSet(ck, resObj);
-          setTimeout(function() { upgradeWatchBanner(top_links); }, 250);
-          setTimeout(function() { upgradeWatchBanner(top_links); }, 1400);
-        }
+        if (top_links.length) cSet(ck, resObj);
         return resObj;
       } catch (_) {
         return { top_links: [], backup_links: [], removed_dead: 0 };
@@ -734,14 +619,14 @@
   }
 
   async function fetchLivePage(pg, isBg) {
-    const ck = "holo_p_v7_" + pg;
+    const ck = "holo_p_v8_" + pg;
     const cached = cGet(ck, 600000);
     if (cached && cached.length >= 10) return cached;
     if (inflight[ck]) return inflight[ck];
     inflight[ck] = (async function() {
       try {
         const u = pg <= 1 ? (BASE + "/") : (BASE + "/page/" + pg + "/");
-        const nr = await nativeGet(u, BASE + "/", 7000, isBg);
+        const nr = await nativeGet(u, BASE + "/", 7500, isBg);
         if (nr.ok && nr.text) {
           const items = parseCards(nr.text);
           if (items.length) {
@@ -795,11 +680,11 @@
       if (u.pathname === "/api/search") {
         const q = (u.searchParams.get("q") || "").trim();
         if (q.length < 2) return mkJson({ q: q, items: [] });
-        const ck = "holo_s_v7_" + q.toLowerCase();
+        const ck = "holo_s_v8_" + q.toLowerCase();
         const cached = cGet(ck, 600000);
         if (cached && cached.length) return mkJson({ q: q, items: cached });
         const su = SRCH + "?q=" + encodeURIComponent(q) + "&query_by=post_title&sort_by=sort_by_date:desc&limit=24&highlight_fields=none&use_cache=true&page=1";
-        const nr = await nativeGet(su, BASE + "/", 7000, false);
+        const nr = await nativeGet(su, BASE + "/", 7500, false);
         if (nr.ok && nr.text) {
           try {
             const d = JSON.parse(nr.text);
@@ -831,7 +716,7 @@
 
       if (u.pathname === "/api/latest") {
         const pg = Math.max(1, parseInt(u.searchParams.get("page") || "1", 10) || 1);
-        const ck = "holo_p_v7_" + pg;
+        const ck = "holo_p_v8_" + pg;
         const cached = cGet(ck, 600000);
         if (cached && cached.length >= 10) {
           bgPreload(pg, cached);
@@ -846,14 +731,9 @@
 
       if (u.pathname === "/api/movie") {
         const mv = (u.searchParams.get("url") || "").trim();
-        activeMovieUrl = mv;
-        lastVerifiedStreams = [];
         if (mv.startsWith("http")) {
           const parsed = await fetchMovieNative(mv, false);
-          if (parsed) {
-            activeMovieTitle = parsed.title || "HOLO TV";
-            return mkJson(parsed);
-          }
+          if (parsed) return mkJson(parsed);
         }
         return mkJson({ title: "Movie", poster: "", source: mv, imdb: "", screenshots: [], links: [] });
       }
@@ -870,62 +750,33 @@
       if (u.pathname === "/api/resolve") {
         const ru = (u.searchParams.get("url") || "").trim();
         if (!ru.startsWith("http")) return mkJson({ mirrors: [] });
-        const ck = "holo_r_v7_" + ru.slice(-80);
+        const ck = "holo_r_v8_" + ru.slice(-80);
         const cached = cGet(ck, 1200000);
         if (cached && cached.length) return mkJson({ mirrors: cached });
-        const mirrors = await withCap(resolveNativeVerified(ru), 6500, []);
+        const mirrors = await withCap(resolveNativeVerified(ru), 10500, []);
         if (mirrors.length) cSet(ck, mirrors);
         return mkJson({ mirrors: mirrors });
       }
 
-      // Fast /api/fn_check: 3.5s cap so Online Watch banner NEVER hangs, then direct player upgrades it!
-      if (u.pathname === "/api/fn_check") {
-        const ck = "holo_fn_v7_" + u.search.slice(0, 120);
+      // Clean pass-through for built-in Online Watch (NO auto-popup, NO 3.5s kill, cached when found)
+      if (u.pathname === "/api/fn_check" || u.pathname === "/api/hp_resolve") {
+        const ck = "holo_ow_v8_" + u.pathname + "_" + u.search.slice(0, 140);
         const cached = cGet(ck, 1800000);
         if (cached) return mkJson(cached);
         const ctrl = new AbortController();
-        const tid = setTimeout(function() { ctrl.abort(); }, 3500);
+        const tid = setTimeout(function() { ctrl.abort(); }, 22000);
         try {
           const res = await origFetch(input, Object.assign({}, init || {}, { signal: ctrl.signal }));
           clearTimeout(tid);
           if (res.ok) {
             const j = await res.clone().json().catch(function(){ return null; });
-            if (j && (j.found || j.available || j.ok)) {
-              cSet(ck, j);
-              return res;
-            }
+            if (j && (j.found || j.available || j.ok || j.m3u8_proxy)) cSet(ck, j);
           }
+          return res;
         } catch (_) {
           clearTimeout(tid);
+          return mkJson({ ok: false, found: false, available: false });
         }
-        setTimeout(function() { upgradeWatchBanner(lastVerifiedStreams.map(function(s){ return { quality: s.q, size: s.size, mirrors: [{ url: s.url }] }; })); }, 400);
-        return mkJson({ ok: false, found: false, available: false });
-      }
-
-      // /api/hp_resolve: 10s cap + fallback to verified direct stream player
-      if (u.pathname === "/api/hp_resolve") {
-        const ck = "holo_hp_v7_" + u.search.slice(0, 120);
-        const cached = cGet(ck, 1800000);
-        if (cached) return mkJson(cached);
-        const ctrl = new AbortController();
-        const tid = setTimeout(function() { ctrl.abort(); }, 10000);
-        try {
-          const res = await origFetch(input, Object.assign({}, init || {}, { signal: ctrl.signal }));
-          clearTimeout(tid);
-          if (res.ok) {
-            const j = await res.clone().json().catch(function(){ return null; });
-            if (j && j.found && j.m3u8_proxy) {
-              cSet(ck, j);
-              return res;
-            }
-          }
-        } catch (_) {
-          clearTimeout(tid);
-        }
-        if (lastVerifiedStreams.length) {
-          setTimeout(function() { openHoloPlayer(lastVerifiedStreams[0].url, lastVerifiedStreams[0].q); }, 100);
-        }
-        return mkJson({ ok: false, found: false });
       }
     } catch (_) {}
     return origFetch(input, init);
